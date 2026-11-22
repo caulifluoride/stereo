@@ -466,7 +466,8 @@ impl State {
     /// A song wouldn't play: say so and try the next, unless nothing in a row plays.
     pub fn failed(&mut self, token: u64, why: String) {
         let Some(n) = self.now.filter(|n| n.token == token) else { return };
-        let name = self.lib.get(n.track).map(|t| t.title.clone()).unwrap_or_default();
+        let (name, path) = self.lib.get(n.track).map(|t| (t.title.clone(), t.path.clone())).unwrap_or_default();
+        eprintln!("stereo: couldn't play {}: {why}", path.display());
         self.notice = Some(format!("Couldn't play “{name}”: {why}"));
         self.failures += 1;
         if self.failures < 5 {

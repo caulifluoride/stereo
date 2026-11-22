@@ -7,6 +7,7 @@
 use rune::{Color, Cx, Drag, El, Icon, Phase, Tx, col, el, icon, oklch, row, spacer, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, TextInput};
 
+use crate::dialogs::Dialog;
 use crate::{State, icons, menus};
 
 pub const HEIGHT: f32 = 66.0;
@@ -147,7 +148,14 @@ fn lcd(s: &State, k: &Kit, cx: &mut Cx<State>) -> El {
     let Some(t) = s.now.and_then(|n| s.lib.get(n.track)) else {
         let line = match (&s.scan, &s.notice) {
             (Some(_), _) => format!("Importing… {} songs", s.scanned),
-            (None, Some(n)) => n.clone(),
+            (None, Some(n)) => {
+                // Too long for the LCD, often: a click shows the whole of it, to copy.
+                let n = n.clone();
+                return panel.items_center()
+                    .child(text(n.clone()).font(k.ty.ui_medium).color(p.text).truncate())
+                    .role("button").label(n.clone()).help("Click to read the whole message")
+                    .on_press(move |s: &mut State| s.dialog = Some(Dialog::Notice(n.clone())));
+            }
             (None, None) => "Stereo".into(),
         };
         return panel.items_center().child(text(line).font(k.ty.ui_medium).color(p.text).truncate());

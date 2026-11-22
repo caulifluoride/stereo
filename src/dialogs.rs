@@ -1,5 +1,5 @@
 //! The windows over the app: confirming songs leave the library, the sleep timer, the
-//! keyboard shortcuts and About. Settings, Get Info and the smart playlist editor have
+//! keyboard shortcuts, About and the whole of a message the LCD cut short. Settings, Get Info and the smart playlist editor have
 //! modules of their own.
 
 use std::collections::HashSet;
@@ -21,6 +21,8 @@ pub enum Dialog {
     Info,
     SmartEditor,
     Sleep,
+    /// A notice in full, to read and copy.
+    Notice(String),
 }
 
 pub const SHORTCUTS: &[(&str, &str)] = &[
@@ -112,6 +114,17 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
                     .child(text(*what).font(k.ty.small).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)));
             }
             KitDialog::new("shortcuts", "Keyboard Shortcuts").child(list).width(480.0).open(true).on_close(close).build(k, layer);
+        }
+        Dialog::Notice(msg) => {
+            let copy = msg.clone();
+            let buttons = row().key("notice-buttons").w_full().gap(8.0)
+                .child(spacer())
+                .child(Button::new("Copy").variant(ButtonVariant::Outline).on_press_tx(move |_: &mut State, tx| tx.copy(copy.clone())).build(k).key("notice-copy"))
+                .child(Button::new("OK").variant(ButtonVariant::Contrast).on_press(close).build(k).key("notice-ok"));
+            let body = col().w_full().px(16.0).pb(16.0).gap(14.0)
+                .child(text(msg.clone()).key("notice-text").font(k.ty.ui).color(k.c.text_base).wrap().selectable(true))
+                .child(buttons);
+            KitDialog::new("notice", "Message").child(body).width(480.0).fit().open(true).on_close(close).build(k, layer);
         }
         Dialog::About => {
             let body = col().gap(6.0)

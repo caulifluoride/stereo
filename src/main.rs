@@ -594,7 +594,10 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     for e in s.engine.take_news() {
         changed = true;
         match e {
-            Event::NoDevice(why) => s.notice = Some(format!("No sound device: {why}")),
+            Event::NoDevice(why) => {
+                eprintln!("stereo: no sound device: {why}");
+                s.notice = Some(format!("No sound device: {why}"));
+            }
             Event::Ended(t) => {
                 s.failures = 0;
                 s.ended(t);
@@ -757,6 +760,7 @@ fn main() {
             }),
             ("menu", |s: &mut State| s.menu = Some(menus::Menu::sample(s))),
             ("shortcuts", |s: &mut State| s.dialog = Some(dialogs::Dialog::Shortcuts)),
+            ("notice", |s: &mut State| s.dialog = Some(dialogs::Dialog::Notice("Couldn't play “Lazy Afternoon”: it's Opus audio, which Stereo can't decode yet".into()))),
             ("settings", |s: &mut State| prefs::open(s, prefs::Tab::Playback)),
             ("settings-library", |s: &mut State| prefs::open(s, prefs::Tab::Library)),
             ("settings-online", |s: &mut State| prefs::open(s, prefs::Tab::Online)),

@@ -11,12 +11,13 @@
 //! Rune plays audio through AVFoundation and Media Foundation but has no Linux backend, so
 //! Stereo decodes with symphonia and plays through cpal, by way of rodio, everywhere.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rodio::decoder::DecoderError;
 use rodio::{Decoder, DeviceSinkBuilder, Player};
 
 use crate::dsp::{Dsp, Tone, ToneSettings, read_levels};
@@ -159,8 +160,51 @@ struct Fade {
 
 fn open(song: &Song, tone: &Arc<Tone>) -> Result<Dsp<Decoder<std::io::BufReader<std::fs::File>>>, String> {
     let f = std::fs::File::open(&song.path).map_err(|e| e.to_string())?;
-    let d = Decoder::try_from(f).map_err(|e| e.to_string())?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut b = Decoder::builder().with_data(std::io::BufReader::new(f)).with_byte_len(len).with_seekable(true);
+    if let Some(ext) = song.path.extension().and_then(|e| e.to_str()) {
+        b = b.with_hint(ext);
+    }
+    let d = b.build().map_err(|e| match e {
+        DecoderError::UnrecognizedFormat => unsupported(&song.path),
+        e => e.to_string(),
+    })?;
     Ok(Dsp::new(d, tone.clone(), read_levels(&song.path)))
+}
+
+/// Why symphonia found no decoder for a file. rodio reports every such file as "format not
+/// recognized", whether symphonia couldn't read the container or has no decoder for the codec
+/// inside it, so this probes the file again to say which.
+fn unsupported(path: &Path) -> String {
+    use symphonia::core::codecs::*;
+    use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let Ok(f) = std::fs::File::open(path) else { return "the file can't be read".into() };
+    let mut hint = Hint::new();
+    hint.with_extension(ext);
+    let mss = MediaSourceStream::new(Box::new(f), Default::default());
+    let probed = match symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return format!("Stereo can't read this kind of file ({e})"),
+    };
+    let Some(track) = probed.format.default_track() else { return "the file has no audio in it".into() };
+    let codec = track.codec_params.codec;
+    if symphonia::default::get_codecs().get_codec(codec).is_some() {
+        return format!("the decoder for its audio ({codec}) wouldn't start");
+    }
+    let name = match codec {
+        CODEC_TYPE_OPUS => "Opus",
+        CODEC_TYPE_WMA => "WMA",
+        CODEC_TYPE_WAVPACK => "WavPack",
+        CODEC_TYPE_MONKEYS_AUDIO => "Monkey's Audio",
+        CODEC_TYPE_MUSEPACK => "Musepack",
+        CODEC_TYPE_SPEEX => "Speex",
+        CODEC_TYPE_TTA => "TTA",
+        CODEC_TYPE_EAC3 => "E-AC-3",
+        CODEC_TYPE_DCA => "DTS",
+        _ => return format!("Stereo has no decoder for its audio (codec {codec})"),
+    };
+    format!("it's {name} audio, which Stereo can't decode yet")
 }
 
 fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, tone: Arc<Tone>, wake: rune::Waker) {
