@@ -426,7 +426,15 @@ impl State {
             Job::TagsWritten(failed) => {
                 if let Some(first) = failed.first() {
                     let more = if failed.len() > 1 { format!(" (and {} more)", failed.len() - 1) } else { String::new() };
-                    self.notice = Some(format!("Couldn't save tags: {first}{more}"));
+                    let message = format!("Couldn't save tags: {first}{more}");
+                    self.notice = Some(message.clone());
+                    // A failed save must not be silent: while a song plays the LCD shows the
+                    // song, not the notice, so show it in a dialog to be read and dismissed.
+                    if self.dialog.is_none() {
+                        self.dialog = Some(dialogs::Dialog::Notice(format!(
+                            "{message}\n\nTheir tags changed in the library only. Check that the files are writable and not open in another program."
+                        )));
+                    }
                 }
                 self.art.forget();
                 self.request_art();

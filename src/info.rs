@@ -23,6 +23,8 @@ pub struct Draft {
     mixed: [bool; 8],
     /// New artwork for every song, or `Some(None)` to take it out.
     cover: Option<Option<Vec<u8>>>,
+    /// Some of the songs' files can't be written (read-only, or held open elsewhere).
+    unwritable: bool,
 }
 
 fn values(t: &Track) -> [String; 8] {
@@ -55,8 +57,11 @@ pub fn open(s: &mut State) {
         }
     }
     let edits = original.clone().map(TextEdit::new);
+    // Read-only files (or ones another program holds) can't take their tags; say so before
+    // Save rather than failing quietly after it.
+    let unwritable = ts.iter().any(|t| t.path.exists() && std::fs::OpenOptions::new().write(true).open(&t.path).is_err());
     s.menu = None;
-    s.info = Some(Draft { ids, edits, original, mixed, cover: None });
+    s.info = Some(Draft { ids, edits, original, mixed, cover: None, unwritable });
     s.dialog = Some(Dialog::Info);
 }
 
@@ -80,7 +85,7 @@ fn edit(d: &Draft) -> TagEdit {
     };
     let num = |i: usize| changed(i).and_then(|v| number(&v));
     TagEdit {
-        title: changed(0).filter(|t| !t.is_empty()),
+        title: changed(0),
         artist: changed(1),
         album: changed(2),
         album_artist: changed(3),
@@ -180,13 +185,23 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
     }
     let ids: HashSet<TrackId> = d.ids.iter().copied().collect();
     let missing = ids.iter().any(|id| s.missing.contains(id));
+    let warning = match (missing, d.unwritable) {
+        (true, true) => "Some files are missing or read-only; their tags change in the library only.",
+        (true, false) => "Some files are missing; their tags change in the library only.",
+        (false, true) => "Some files are read-only or open elsewhere; their tags change in the library only.",
+        (false, false) => "",
+    };
     let buttons = row().key("info-buttons").w_full().gap(8.0).pt(6.0)
-        .child(if missing { text("Some of these files are missing; their tags change in the library only.").font(k.ty.small).color(k.c.text_muted) } else { spacer() })
+        .child(if warning.is_empty() { spacer() } else { text(warning).font(k.ty.small).color(k.c.text_muted) })
         .child(spacer())
         .child(Button::new("Cancel").variant(ButtonVariant::Outline).on_press(close).build(k).key("info-cancel"))
         .child(Button::new("Save").variant(ButtonVariant::Contrast).on_press(save).build(k).key("info-save"));
     KitDialog::new("info", title)
-        .description(if n == 1 { "Changes are saved into the song's file." } else { "Fields you type in change every song; the others stay as they are." })
+        .description(if n == 1 {
+            if d.unwritable { "Changes can't be written to this file; they change in the library only." } else { "Changes are saved into the song's file." }
+        } else {
+            "Fields you type in change every song; the others stay as they are."
+        })
         .child(col().w_full().px(16.0).pb(16.0).gap(10.0).child(form).child(buttons))
         .width(520.0)
         .fit()
@@ -200,7 +215,7 @@ mod tests {
     use super::*;
 
     fn draft(original: [&str; 8], mixed: [bool; 8], now: [&str; 8]) -> Draft {
-        Draft { ids: vec![1], edits: now.map(TextEdit::new), original: original.map(String::from), mixed, cover: None }
+        Draft { ids: vec![1], edits: now.map(TextEdit::new), original: original.map(String::from), mixed, cover: None, unwritable: false }
     }
 
     #[test]
@@ -213,6 +228,14 @@ mod tests {
         assert_eq!(e.year, Some(2002));
         assert_eq!(e.track_no, Some(3), "3/12 reads as track 3");
         assert_eq!(e.disc_no, None);
+    }
+
+    #[test]
+    fn clearing_the_title_is_a_change_too() {
+        let d = draft(["T", "A", "", "", "", "", "", ""], [false; 8], ["", "A", "", "", "", "", "", ""]);
+        let e = edit(&d);
+        assert_eq!(e.title.as_deref(), Some(""), "an emptied name clears it, as the other fields do");
+        assert!(!e.is_empty());
     }
 
     #[test]

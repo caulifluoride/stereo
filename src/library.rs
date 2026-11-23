@@ -268,6 +268,10 @@ impl TagEdit {
             }
         };
         set(&mut t.title, &self.title);
+        // An emptied name reads as the file's own name, as a file with no title tag does.
+        if t.title.is_empty() {
+            t.title = t.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
         set(&mut t.artist, &self.artist);
         set(&mut t.album, &self.album);
         set(&mut t.album_artist, &self.album_artist);
@@ -284,12 +288,24 @@ impl TagEdit {
     }
 }
 
+/// An error with its causes under it, as `failed to write to file: Permission denied`.
+fn why(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(e) = source {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        source = e.source();
+    }
+    out
+}
+
 /// Writes `edit` into the file's main tag, making one if it has none.
 pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<(), String> {
     use lofty::config::WriteOptions;
     use lofty::picture::{Picture, PictureType};
     use lofty::tag::Tag;
-    let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let mut tagged = lofty::read_from_path(path).map_err(|e| why(&e))?;
     if tagged.primary_tag().is_none() {
         let kind = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(kind));
@@ -328,7 +344,7 @@ pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<(), String> {
             tag.push_picture(Picture::unchecked(bytes.clone()).pic_type(PictureType::CoverFront).build());
         }
     }
-    tagged.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+    tagged.save_to_path(path, WriteOptions::default()).map_err(|e| why(&e))
 }
 
 pub fn is_audio(p: &Path) -> bool {
@@ -475,5 +491,13 @@ mod tests {
         lib.remember_folder(Path::new("/m"));
         lib.remember_folder(Path::new("/m/jazz"));
         assert_eq!(lib.folders, vec![PathBuf::from("/m")]);
+    }
+
+    #[test]
+    fn clearing_a_name_falls_back_to_the_file_stem() {
+        let mut t = track("/m/Some Song.mp3");
+        let edit = TagEdit { title: Some(String::new()), ..TagEdit::default() };
+        edit.apply(&mut t);
+        assert_eq!(t.title, "Some Song");
     }
 }
