@@ -9,7 +9,8 @@
 //! catches up without loading anything.
 //!
 //! Rune plays audio through AVFoundation and Media Foundation but has no Linux backend, so
-//! Stereo decodes with symphonia and plays through cpal, by way of rodio, everywhere.
+//! Stereo decodes with symphonia (and Opus with opuscule) and plays through cpal, by way of
+//! rodio, everywhere.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rodio::decoder::DecoderError;
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 
 use crate::dsp::{Dsp, Tone, ToneSettings, read_levels};
 
@@ -158,17 +159,22 @@ struct Fade {
     secs: f32,
 }
 
-fn open(song: &Song, tone: &Arc<Tone>) -> Result<Dsp<Decoder<std::io::BufReader<std::fs::File>>>, String> {
+fn open(song: &Song, tone: &Arc<Tone>) -> Result<Dsp<Box<dyn Source + Send>>, String> {
     let f = std::fs::File::open(&song.path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let mut b = Decoder::builder().with_data(std::io::BufReader::new(f)).with_byte_len(len).with_seekable(true);
     if let Some(ext) = song.path.extension().and_then(|e| e.to_str()) {
         b = b.with_hint(ext);
     }
-    let d = b.build().map_err(|e| match e {
-        DecoderError::UnrecognizedFormat => unsupported(&song.path),
-        e => e.to_string(),
-    })?;
+    let d: Box<dyn Source + Send> = match b.build() {
+        Ok(d) => Box::new(d),
+        // Symphonia has no Opus decoder of its own.
+        Err(DecoderError::UnrecognizedFormat) => match crate::opus::Opus::open(&song.path)? {
+            Some(o) => Box::new(o),
+            None => return Err(unsupported(&song.path)),
+        },
+        Err(e) => return Err(e.to_string()),
+    };
     Ok(Dsp::new(d, tone.clone(), read_levels(&song.path)))
 }
 
@@ -193,7 +199,6 @@ fn unsupported(path: &Path) -> String {
         return format!("the decoder for its audio ({codec}) wouldn't start");
     }
     let name = match codec {
-        CODEC_TYPE_OPUS => "Opus",
         CODEC_TYPE_WMA => "WMA",
         CODEC_TYPE_WAVPACK => "WavPack",
         CODEC_TYPE_MONKEYS_AUDIO => "Monkey's Audio",

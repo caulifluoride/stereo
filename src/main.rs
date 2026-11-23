@@ -31,6 +31,7 @@ mod m3u;
 mod menus;
 mod mpris;
 mod net;
+mod opus;
 mod party;
 mod partyview;
 mod prefs;
