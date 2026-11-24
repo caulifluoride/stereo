@@ -330,14 +330,14 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>, tab: Tab) {
         Tab::Appearance => appearance(s, k),
         Tab::Online => online(s, k),
     };
-    let page = col().key(format!("prefs-{}", tab.name())).w_full().h(460.0).min_h(0.0).px(4.0).pb(16.0)
+    let page = col().key(format!("prefs-{}", tab.name())).w_full().grow(1.0).min_h(0.0).px(4.0).pb(16.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(body)
         .scroll_bar(k);
-    let content = col().key("prefs").w_full().gap(12.0).px(16.0).pb(16.0)
+    let content = col().key("prefs").w_full().grow(1.0).min_h(0.0).gap(12.0).px(16.0).pb(16.0)
         .child(row().w_full().child(spacer()).child(tabs).child(spacer()))
         .child(page);
-    KitDialog::new("settings", "Settings").child(content).width(640.0).fit().open(true).on_close(|s: &mut State| {
+    KitDialog::new("settings", "Settings").child(content).width(640.0).open(true).on_close(|s: &mut State| {
         s.dialog = None;
         s.menu = None;
     }).build(k, layer);

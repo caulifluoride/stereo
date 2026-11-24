@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 
-use rune::{El, FileDialogOptions, TextEdit, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit, TextInput};
+use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit, ScrollBar, TextInput};
 
 use crate::dialogs::Dialog;
 use crate::library::{TagEdit, Track, TrackId, write_tags};
@@ -196,15 +196,21 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(spacer())
         .child(Button::new("Cancel").variant(ButtonVariant::Outline).on_press(close).build(k).key("info-cancel"))
         .child(Button::new("Save").variant(ButtonVariant::Contrast).on_press(save).build(k).key("info-save"));
+    let fields = col().key("info-scroll").w_full().grow(1.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(form)
+        .scroll_bar(k);
+    let body = col().w_full().grow(1.0).min_h(0.0).px(16.0).pb(16.0).gap(10.0)
+        .child(fields)
+        .child(buttons);
     KitDialog::new("info", title)
         .description(if n == 1 {
             if d.unwritable { "Changes can't be written to this file; they change in the library only." } else { "Changes are saved into the song's file." }
         } else {
             "Fields you type in change every song; the others stay as they are."
         })
-        .child(col().w_full().px(16.0).pb(16.0).gap(10.0).child(form).child(buttons))
+        .child(body)
         .width(520.0)
-        .fit()
         .open(true)
         .on_close(close)
         .build(k, layer);

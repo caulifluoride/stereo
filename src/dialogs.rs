@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use rune::{El, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit};
+use rune::{El, ScrollSpec, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit, ScrollBar};
 
 use crate::State;
 use crate::control::Sleep;
@@ -113,7 +113,12 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
                     .child(text(*keys).font(k.ty.small_medium).color(k.c.text_base).w(170.0))
                     .child(text(*what).font(k.ty.small).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)));
             }
-            KitDialog::new("shortcuts", "Keyboard Shortcuts").child(list).width(480.0).open(true).on_close(close).build(k, layer);
+            let list = col().key("shortcut-scroll").w_full().grow(1.0).min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list)
+                .scroll_bar(k);
+            let body = col().w_full().grow(1.0).min_h(0.0).px(16.0).pb(16.0).child(list);
+            KitDialog::new("shortcuts", "Keyboard Shortcuts").child(body).width(480.0).open(true).on_close(close).build(k, layer);
         }
         Dialog::Notice(msg) => {
             let copy = msg.clone();
@@ -121,8 +126,14 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(spacer())
                 .child(Button::new("Copy").variant(ButtonVariant::Outline).on_press_tx(move |_: &mut State, tx| tx.copy(copy.clone())).build(k).key("notice-copy"))
                 .child(Button::new("OK").variant(ButtonVariant::Contrast).on_press(close).build(k).key("notice-ok"));
-            let body = col().w_full().px(16.0).pb(16.0).gap(14.0)
+            // A fitted dialog must stay inside the smallest window, so a long message
+            // scrolls instead of pushing the buttons off the bottom.
+            let message = col().key("notice-scroll").w_full().max_h(280.0).min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
                 .child(text(msg.clone()).key("notice-text").font(k.ty.ui).color(k.c.text_base).wrap().selectable(true))
+                .scroll_bar(k);
+            let body = col().w_full().px(16.0).pb(16.0).gap(14.0)
+                .child(message)
                 .child(buttons);
             KitDialog::new("notice", "Message").child(body).width(480.0).fit().open(true).on_close(close).build(k, layer);
         }

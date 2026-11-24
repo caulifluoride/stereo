@@ -2,8 +2,8 @@
 //! themselves (a field, a comparison, a value), and an optional limit. It shows how many songs
 //! match as the rules change.
 
-use rune::{El, TextEdit, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog as KitDialog, IconButton, IconButtonVariant, Kit, SegmentedControl, TextInput};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog as KitDialog, IconButton, IconButtonVariant, Kit, ScrollBar, SegmentedControl, TextInput};
 
 use crate::dialogs::Dialog;
 use crate::menus::Menu;
@@ -231,6 +231,11 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(spacer())
         .child(Button::new("Cancel").variant(ButtonVariant::Outline).on_press(close).build(k).key("smart-cancel"))
         .child(Button::new("Save").variant(ButtonVariant::Contrast).on_press(save).build(k).key("smart-save"));
+    // Cap the rules so a long list scrolls while a short one keeps the dialog compact.
+    let rules = col().key("smart-rules-scroll").w_full().max_h(140.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(rules)
+        .scroll_bar(k);
     let body = col().w_full().px(16.0).pb(16.0).gap(12.0)
         .child(row().w_full().gap(12.0).center_y().child(text("Name").font(k.ty.ui).color(k.c.text_muted)).child(name))
         .child(row().w_full().gap(8.0).center_y().child(text("Match").font(k.ty.ui).color(k.c.text_muted)).child(matching).child(text("of the following rules:").font(k.ty.ui).color(k.c.text_muted)))
