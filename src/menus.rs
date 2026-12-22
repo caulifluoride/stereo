@@ -108,6 +108,10 @@ pub fn wrap(s: &State, k: &Kit, pane: El, layer: &mut Vec<El>) -> El {
             close(s);
             crate::info::open(s);
         }))
+        .item(MenuItem::new("Reload Tags from Files").disabled(n == 0).on_select(|s: &mut State| {
+            close(s);
+            reload_selected_tags(s);
+        }))
         .item(MenuItem::new("Show in File Manager").disabled(n != 1).on_select(|s: &mut State| {
             close(s);
             show_file(s);
@@ -133,6 +137,18 @@ pub fn wrap(s: &State, k: &Kit, pane: El, layer: &mut Vec<El>) -> El {
 /// A context menu's trigger wraps its pane in a row of its own; it fills where the pane did.
 fn fill(trigger: El) -> El {
     trigger.w_full().h_full().min_h(0.0).min_w(0.0)
+}
+
+/// Reads the selected songs' tags again from their files, for edits made outside the app.
+fn reload_selected_tags(s: &mut State) {
+    let ids: Vec<TrackId> = if s.view == View::Party {
+        let sel = partyview::selected(s);
+        s.party_rows.iter().filter(|(e, _)| sel.contains(&e.serial)).map(|(e, _)| e.track).collect()
+    } else {
+        s.selected_tracks()
+    };
+    let paths: Vec<_> = ids.iter().filter_map(|&id| s.lib.get(id)).map(|t| t.path.clone()).collect();
+    s.reload_tags(paths);
 }
 
 /// Shows the selected song's file in the file manager.
@@ -217,6 +233,10 @@ fn party_menu(s: &State, k: &Kit, pane: El, at: Option<PointerPress>, layer: &mu
         .item(MenuItem::new("Get Info").shortcut("Ctrl+I").on_select(|s: &mut State| {
             close(s);
             crate::info::open(s);
+        }))
+        .item(MenuItem::new("Reload Tags from Files").disabled(sel.is_empty()).on_select(|s: &mut State| {
+            close(s);
+            reload_selected_tags(s);
         }))
         .item(MenuItem::new("Show in File Manager").disabled(one.is_none()).on_select(|s: &mut State| {
             close(s);
@@ -385,6 +405,11 @@ pub fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             close(s);
             let folders = s.lib.folders.clone();
             s.import(folders);
+        }))
+        .item(MenuItem::new("Reload Tags from Files").disabled(s.lib.tracks.is_empty()).on_select(|s: &mut State| {
+            close(s);
+            let paths = s.lib.tracks.iter().map(|t| t.path.clone()).collect();
+            s.reload_tags(paths);
         }))
         .item(MenuItem::new("New Playlist").shortcut("Ctrl+N").on_select(|s: &mut State| {
             close(s);

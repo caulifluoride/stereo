@@ -35,6 +35,8 @@ pub struct Track {
     pub duration: f32,
     /// Bytes on disk.
     pub size: u64,
+    /// When the file was last changed, in Unix milliseconds, as last read.
+    pub modified: Option<u64>,
     /// 0 to 5 stars.
     pub rating: u8,
     pub plays: u32,
@@ -48,6 +50,22 @@ impl Track {
     /// The artist an album files under: its album artist, else the track's own.
     pub fn album_artist_or_artist(&self) -> &str {
         if self.album_artist.is_empty() { &self.artist } else { &self.album_artist }
+    }
+
+    /// Takes the tags and file facts a fresh read found, keeping this copy's id, rating, play
+    /// counts and dates: what only the app knows about the song.
+    pub fn take_tags_from(&mut self, fresh: &Track) {
+        self.title = fresh.title.clone();
+        self.artist = fresh.artist.clone();
+        self.album = fresh.album.clone();
+        self.album_artist = fresh.album_artist.clone();
+        self.genre = fresh.genre.clone();
+        self.year = fresh.year;
+        self.track_no = fresh.track_no;
+        self.disc_no = fresh.disc_no;
+        self.duration = fresh.duration;
+        self.size = fresh.size;
+        self.modified = fresh.modified;
     }
 }
 
@@ -195,7 +213,10 @@ impl Library {
 pub fn read_track(path: &Path) -> Option<Track> {
     let tagged = lofty::read_from_path(path).ok()?;
     let mut t = Track { path: path.to_path_buf(), duration: tagged.properties().duration().as_secs_f32(), ..Track::default() };
-    t.size = std::fs::metadata(path).map_or(0, |m| m.len());
+    if let Ok(m) = std::fs::metadata(path) {
+        t.size = m.len();
+        t.modified = m.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    }
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
         let s = |v: Option<std::borrow::Cow<'_, str>>| v.map(|c| c.trim().to_string()).unwrap_or_default();
         t.title = s(tag.title());
@@ -358,9 +379,15 @@ pub enum Found {
     Done(usize),
 }
 
+/// A file's last change, in Unix milliseconds, as [`read_track`] records it.
+fn modified(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64)
+}
+
 /// Walks `roots` (folders or single files) on a worker, sending tracks in batches and calling
-/// `wake` after each. Files in `known` are skipped without being opened.
-pub fn scan(roots: Vec<PathBuf>, known: HashSet<PathBuf>, wake: rune::Waker) -> Receiver<Found> {
+/// `wake` after each. Files in `known` are skipped unless their modification time differs from
+/// the one remembered, so tags changed while the app was closed are read again.
+pub fn scan(roots: Vec<PathBuf>, known: HashMap<PathBuf, Option<u64>>, wake: rune::Waker) -> Receiver<Found> {
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new().name("stereo-scan".into()).spawn(move || {
         let mut batch = Vec::new();
@@ -368,7 +395,12 @@ pub fn scan(roots: Vec<PathBuf>, known: HashSet<PathBuf>, wake: rune::Waker) -> 
         let files = roots.into_iter().flat_map(|r| walkdir::WalkDir::new(r).follow_links(true).into_iter().filter_map(Result::ok));
         for entry in files {
             let p = entry.path();
-            if !entry.file_type().is_file() || !is_audio(p) || known.contains(p) {
+            if !entry.file_type().is_file() || !is_audio(p) {
+                continue;
+            }
+            if let Some(was) = known.get(p)
+                && *was == modified(p)
+            {
                 continue;
             }
             seen += 1;
@@ -499,5 +531,33 @@ mod tests {
         let edit = TagEdit { title: Some(String::new()), ..TagEdit::default() };
         edit.apply(&mut t);
         assert_eq!(t.title, "Some Song");
+    }
+
+    #[test]
+    fn refreshing_tags_keeps_the_apps_own_facts() {
+        let mut t = Track {
+            id: 7,
+            path: "/m/a.mp3".into(),
+            title: "Old".into(),
+            rating: 5,
+            plays: 3,
+            skips: 1,
+            last_played: Some(9),
+            added: 4,
+            ..Track::default()
+        };
+        let fresh = Track {
+            path: "/m/a.mp3".into(),
+            title: "New".into(),
+            artist: "Artist".into(),
+            duration: 12.0,
+            size: 34,
+            modified: Some(56),
+            ..Track::default()
+        };
+        t.take_tags_from(&fresh);
+        assert_eq!((t.id, t.title.as_str(), t.artist.as_str()), (7, "New", "Artist"));
+        assert_eq!((t.rating, t.plays, t.skips, t.last_played, t.added), (5, 3, 1, Some(9), 4));
+        assert_eq!((t.duration, t.size, t.modified), (12.0, 34, Some(56)));
     }
 }

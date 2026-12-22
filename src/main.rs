@@ -60,7 +60,7 @@ use rune_kit::{Kit, TableState};
 
 use audio::{Engine, Event};
 use control::{Now, Sleep};
-use library::{Found, Library, TrackId};
+use library::{Found, Library, Track, TrackId};
 use party::Place;
 use queue::Queue;
 use rows::{Browser, View};
@@ -73,6 +73,8 @@ pub enum Job {
     Missing(HashSet<TrackId>),
     /// Tags were written: the songs whose files couldn't be, and why.
     TagsWritten(Vec<String>),
+    /// Files changed on disk: their tags read again.
+    TagsChanged(Vec<Track>),
     /// A Last.fm sign-in: the session key, or why not.
     LastFm(Result<String, String>),
     ScrobbleFailed(String),
@@ -258,7 +260,7 @@ impl State {
             self.scan_next.extend(paths);
             return;
         }
-        let known = self.lib.tracks.iter().map(|t| t.path.clone()).collect();
+        let known = self.lib.tracks.iter().map(|t| (t.path.clone(), t.modified)).collect();
         self.scanned = 0;
         self.scan = Some(library::scan(paths, known, wake));
         self.changed();
@@ -275,6 +277,19 @@ impl State {
         }
         self.pending_adds.extend(new.iter().map(|p| (id, p.clone())));
         self.import(new);
+    }
+
+    /// Reads `paths`' tags again on a worker; [`Job::TagsChanged`] answers.
+    pub fn reload_tags(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (Some(wake), jobs) = (self.waker.clone(), self.jobs.clone()) else { return };
+        let _ = rune::task::spawn("stereo-reload-tags", move || {
+            let fresh: Vec<Track> = paths.iter().filter_map(|p| library::read_track(p)).collect();
+            let _ = jobs.send(Job::TagsChanged(fresh));
+            wake();
+        });
     }
 
     /// Watches the library's folders, or stops, as the setting and the folders say.
@@ -329,11 +344,30 @@ impl State {
         for id in back {
             changed |= self.missing.remove(&id);
         }
-        let mut new: Vec<PathBuf> = added.into_iter().filter(|p| p.exists() && (p.is_dir() || library::is_audio(p)) && !self.lib.contains_path(p)).collect();
+        let mut new: Vec<PathBuf> = Vec::new();
+        let mut reload: Vec<PathBuf> = Vec::new();
+        for p in added {
+            if !p.exists() || !(p.is_dir() || library::is_audio(&p)) {
+                continue;
+            }
+            if self.lib.contains_path(&p) {
+                // A known song whose file changed: its tags may have been edited elsewhere.
+                if p.is_file() {
+                    reload.push(p);
+                }
+            } else {
+                new.push(p);
+            }
+        }
         new.sort();
         new.dedup();
+        reload.sort();
+        reload.dedup();
         if !new.is_empty() {
             self.import(new);
+        }
+        if !reload.is_empty() {
+            self.reload_tags(reload);
         }
         if changed {
             self.refresh();
@@ -438,6 +472,28 @@ impl State {
                 }
                 self.art.forget();
                 self.request_art();
+            }
+            Job::TagsChanged(fresh) => {
+                let mut updated = false;
+                for t in fresh {
+                    if let Some(id) = self.lib.by_path(&t.path)
+                        && let Some(old) = self.lib.get_mut(id)
+                    {
+                        old.take_tags_from(&t);
+                        updated = true;
+                        if let Some(n) = &mut self.now
+                            && n.track == id
+                        {
+                            n.duration = t.duration;
+                        }
+                    }
+                }
+                if updated {
+                    self.changed();
+                    self.refresh();
+                    self.art.forget();
+                    self.request_art();
+                }
             }
             Job::LastFm(answer) => match answer {
                 Ok(session) => {
@@ -629,6 +685,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     if let Some(rx) = &s.scan {
         let mut added = Vec::new();
+        let mut refreshed = false;
         let mut done = false;
         while let Ok(found) = rx.try_recv() {
             match found {
@@ -636,7 +693,12 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     s.scanned += ts.len();
                     for t in ts {
                         let path = t.path.clone();
-                        if let Some(id) = s.lib.add(t) {
+                        if let Some(id) = s.lib.by_path(&path) {
+                            if let Some(old) = s.lib.get_mut(id) {
+                                old.take_tags_from(&t);
+                            }
+                            refreshed = true;
+                        } else if let Some(id) = s.lib.add(t) {
                             added.push((path, id));
                         }
                     }
@@ -663,11 +725,16 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 s.import(next);
             }
         }
-        if !added.is_empty() {
+        if !added.is_empty() || refreshed {
             s.changed();
             s.refresh();
+            if let Some(n) = &mut s.now
+                && let Some(t) = s.lib.get(n.track)
+            {
+                n.duration = t.duration;
+            }
         }
-        changed |= !added.is_empty() || done;
+        changed |= !added.is_empty() || refreshed || done;
     }
     if let Some(w) = &s.watch {
         let c = w.take();

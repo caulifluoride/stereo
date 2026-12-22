@@ -1,7 +1,8 @@
-//! Watching the library's folders: files that appear are read in, and songs whose files go
-//! away are marked missing rather than dropped (a drive unplugged comes back). The system's
-//! watcher reports on a thread of its own; changes wait here until the UI's poll takes them,
-//! and the UI holds them a couple of seconds so a big copy is read in once.
+//! Watching the library's folders: files that appear are read in, songs whose files change
+//! have their tags read again, and songs whose files go away are marked missing rather than
+//! dropped (a drive unplugged comes back). The system's watcher reports on a thread of its own;
+//! changes wait here until the UI's poll takes them, and the UI holds them a couple of seconds
+//! so a big copy is read in once.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
