@@ -55,7 +55,7 @@ pub fn window_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.dialog = Some(crate::dialogs::Dialog::ConfirmRemove(sel));
                 }
             }
-            View::Smart(_) | View::UserSmart(_) => return false,
+            View::Albums | View::Smart(_) | View::UserSmart(_) => return false,
         }
         return true;
     }
@@ -89,6 +89,7 @@ fn command(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.settings_changed();
             s.refresh();
         }
+        'j' => s.select_view(View::Albums),
         'y' => s.toggle_lyrics(),
         'd' => crate::dialogs::open_bookmarks(s),
         'g' => {

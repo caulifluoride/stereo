@@ -468,18 +468,30 @@ pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<(), String> {
     text(tag, &edit.album, |t, v| t.set_album(v), |t| t.remove_album());
     text(tag, &edit.genre, |t, v| t.set_genre(v), |t| t.remove_genre());
     text(tag, &edit.album_artist, |t, v| { t.insert_text(ItemKey::AlbumArtist, v); }, |t| t.remove_key(ItemKey::AlbumArtist));
-    text(tag, &edit.composer, |t, v| { t.insert_text(ItemKey::Composer, v); }, |t| t.remove_key(ItemKey::Composer));
-    text(tag, &edit.performer, |t, v| { t.insert_text(ItemKey::Performer, v); }, |t| t.remove_key(ItemKey::Performer));
-    text(tag, &edit.conductor, |t, v| { t.insert_text(ItemKey::Conductor, v); }, |t| t.remove_key(ItemKey::Conductor));
-    text(tag, &edit.grouping, |t, v| { t.insert_text(ItemKey::ContentGroup, v); }, |t| t.remove_key(ItemKey::ContentGroup));
-    text(tag, &edit.comment, |t, v| { t.insert_text(ItemKey::Comment, v); }, |t| t.remove_key(ItemKey::Comment));
+    // Not every format has a place for these. What it can hold is still saved.
+    let mut no_place = Vec::new();
+    for (name, value, key) in [
+        ("composer", &edit.composer, ItemKey::Composer),
+        ("performer", &edit.performer, ItemKey::Performer),
+        ("conductor", &edit.conductor, ItemKey::Conductor),
+        ("grouping", &edit.grouping, ItemKey::ContentGroup),
+        ("comment", &edit.comment, ItemKey::Comment),
+    ] {
+        match value.as_deref().map(str::trim) {
+            Some("") => tag.remove_key(key),
+            Some(v) if !tag.insert_text(key, v.to_string()) => no_place.push(name),
+            _ => {}
+        }
+    }
     if let Some(b) = edit.bpm {
         // Some formats hold whole beats only, some either; each takes the kind it knows.
         tag.remove_key(ItemKey::Bpm);
         tag.remove_key(ItemKey::IntegerBpm);
         if b > 0.0 {
-            tag.insert_text(ItemKey::Bpm, crate::tags::trim_number(f64::from(b)));
-            tag.insert_text(ItemKey::IntegerBpm, format!("{b:.0}"));
+            let exact = tag.insert_text(ItemKey::Bpm, crate::tags::trim_number(f64::from(b)));
+            if !tag.insert_text(ItemKey::IntegerBpm, format!("{b:.0}")) && !exact {
+                no_place.push("BPM");
+            }
         }
     }
     match edit.year {
@@ -503,7 +515,8 @@ pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<(), String> {
             tag.push_picture(Picture::unchecked(bytes.clone()).pic_type(PictureType::CoverFront).build());
         }
     }
-    tagged.save_to_path(path, WriteOptions::default()).map_err(|e| why(&e))
+    tagged.save_to_path(path, WriteOptions::default()).map_err(|e| why(&e))?;
+    if no_place.is_empty() { Ok(()) } else { Err(format!("this kind of file has no place for a {}", no_place.join(" or "))) }
 }
 
 pub fn is_audio(p: &Path) -> bool {
@@ -679,6 +692,19 @@ mod tests {
         let edit = TagEdit { title: Some(String::new()), ..TagEdit::default() };
         edit.apply(&mut t);
         assert_eq!(t.title, "Some Song");
+    }
+
+    #[test]
+    fn tags_a_file_cant_hold_are_told_and_the_rest_saved() {
+        let dir = std::env::temp_dir().join(format!("stereo-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.wav");
+        crate::audio::tests::tone(&file);
+        let s = |v: &str| Some(v.to_string());
+        let e = TagEdit { composer: s("C"), performer: s("P"), ..TagEdit::default() };
+        assert_eq!(write_tags(&file, &e), Err("this kind of file has no place for a performer".into()));
+        assert_eq!(read_track(&file).unwrap().composer, "C");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

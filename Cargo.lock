@@ -3769,6 +3769,7 @@ name = "stereo"
 version = "0.1.0"
 dependencies = [
  "ebur128",
+ "image",
  "lofty",
  "md-5",
  "notify",

@@ -47,6 +47,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+B / Ctrl+G", "Show or hide the browser / the artwork"),
     ("Ctrl+Y", "Show or hide the lyrics"),
     ("Ctrl+D", "Bookmarks in the song playing"),
+    ("Ctrl+J", "Show Albums"),
     ("Ctrl+P", "Show Party Shuffle"),
 ];
 

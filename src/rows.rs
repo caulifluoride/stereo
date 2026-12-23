@@ -87,6 +87,8 @@ impl Smart {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Music,
+    /// The covers of every album.
+    Albums,
     Party,
     Smart(Smart),
     /// A smart playlist the user made.
@@ -104,6 +106,7 @@ impl View {
     pub fn key(self) -> String {
         match self {
             View::Music => "src-music".into(),
+            View::Albums => "src-albums".into(),
             View::Party => "src-party".into(),
             View::Smart(s) => format!("src-smart-{}", Smart::ALL.iter().position(|&x| x == s).unwrap_or(0)),
             View::UserSmart(id) => format!("src-usmart-{id}"),
@@ -117,6 +120,7 @@ impl View {
     pub fn title(self, lib: &Library, sizes: &SmartSizes) -> String {
         match self {
             View::Music => "Music".into(),
+            View::Albums => "Albums".into(),
             View::Party => "Party Shuffle".into(),
             View::Smart(s) => s.name(sizes),
             View::UserSmart(id) => lib.smart_list(id).map_or_else(String::new, |p| p.name.clone()),
@@ -130,7 +134,7 @@ impl View {
     /// Whether the list keeps an order of its own (a playlist's, or a smart list's ranking)
     /// until a column is clicked.
     pub fn ordered(self) -> bool {
-        !matches!(self, View::Music | View::Missing)
+        !matches!(self, View::Music | View::Albums | View::Missing)
     }
 }
 
@@ -255,7 +259,7 @@ pub fn duplicates(lib: &Library) -> Vec<TrackId> {
 /// The source's tracks, before the browser and search narrow them.
 pub fn source(lib: &Library, view: View, extra: &Extra) -> Vec<TrackId> {
     match view {
-        View::Music | View::Party => lib.tracks.iter().map(|t| t.id).collect(),
+        View::Music | View::Albums | View::Party => lib.tracks.iter().map(|t| t.id).collect(),
         View::Smart(s) => s.pick(lib, &extra.sizes),
         View::UserSmart(id) => lib.smart_list(id).map(|p| p.pick(lib)).unwrap_or_default(),
         View::Playlist(id) => lib.playlist(id).map(|p| p.tracks.clone()).unwrap_or_default(),

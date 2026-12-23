@@ -135,7 +135,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut library = SidebarSection::new("Library").key("sec-library")
         .collapsed(s.closed.contains("library"))
         .on_toggle(|s: &mut State, _| toggle_section(s, "library"))
-        .row(source_row(s, k, View::Music, "Music".into(), &icons::NOTE));
+        .row(source_row(s, k, View::Music, "Music".into(), &icons::NOTE))
+        .row(source_row(s, k, View::Albums, "Albums".into(), &icons::ALBUMS));
     // These show while they have something in them, or while they're the list showing.
     if !s.up_next.is_empty() || s.view == View::UpNext {
         library = library.row(source_row(s, k, View::UpNext, format!("Up Next ({})", s.up_next.len()), &icons::UP_NEXT));

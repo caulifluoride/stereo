@@ -16,6 +16,16 @@ pub fn notify(title: &str, body: &str) {
     let _ = (title, body);
 }
 
+/// Keeps the computer from sleeping, or lets it again, off the UI thread.
+pub fn keep_awake(on: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rune::task::spawn("stereo-awake", move || linux::keep_awake(on));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = on;
+}
+
 /// Opens the folder holding `path` with the file selected, where the platform can.
 pub fn show_in_folder(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -51,7 +61,7 @@ pub fn file_uri(path: &Path) -> String {
 mod linux {
     use std::collections::HashMap;
     use std::path::Path;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use zbus::blocking::Connection;
@@ -79,6 +89,26 @@ mod linux {
             && let Ok(id) = m.body().deserialize::<u32>()
         {
             LAST.store(id, Ordering::Relaxed);
+        }
+    }
+
+    /// What the desktop gave us to end the request with, while there's one.
+    static AWAKE: Mutex<Option<u32>> = Mutex::new(None);
+
+    pub fn keep_awake(on: bool) {
+        let mut held = AWAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() == on {
+            return;
+        }
+        let Some(bus) = session() else { return };
+        const NAME: &str = "org.freedesktop.ScreenSaver";
+        const PATH: &str = "/org/freedesktop/ScreenSaver";
+        if on {
+            // It lasts as long as our connection does, so a crash can't leave it on.
+            let reply = bus.call_method(Some(NAME), PATH, Some(NAME), "Inhibit", &("Stereo", "Playing music"));
+            *held = reply.ok().and_then(|m| m.body().deserialize::<u32>().ok());
+        } else if let Some(cookie) = held.take() {
+            let _ = bus.call_method(Some(NAME), PATH, Some(NAME), "UnInhibit", &(cookie,));
         }
     }
 

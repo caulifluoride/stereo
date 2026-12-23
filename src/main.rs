@@ -12,11 +12,13 @@
 #![deny(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod albums;
 mod art;
 mod audio;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod console;
+mod commands;
 mod control;
 mod desktop;
 mod dialogs;
@@ -95,6 +97,8 @@ pub enum Job {
     Copied(usize, PathBuf, Vec<String>),
     /// Loudness was measured: the songs that couldn't be, and why.
     Measured(Vec<String>),
+    /// Albums' covers, made small.
+    Covers(Vec<(String, Option<albums::Thumb>)>),
     /// A song's words, if it has any.
     Lyrics(TrackId, Option<lyrics::Lyrics>),
 }
@@ -115,6 +119,13 @@ pub struct State {
     pub rows: Vec<TrackId>,
     /// Each row's key in the table (see [`rows::keys`]).
     pub row_keys: Vec<String>,
+    /// The albums the rows are on, in the Albums view.
+    pub albums: Vec<albums::Album>,
+    pub covers: albums::Covers,
+    /// How wide the main pane was last laid out, for how many covers fit across it.
+    pub main_w: Cell<f32>,
+    /// The desktop was asked to keep the computer awake.
+    awake: bool,
     pub party_rows: Vec<(party::Entry, Place)>,
     pub table: TableState,
     pub table_party: TableState,
@@ -216,6 +227,7 @@ impl State {
         let extra = rows::Extra { sizes: self.settings.smart, up_next: &self.up_next, missing: Some(&self.missing) };
         self.rows = rows::compute(&self.lib, self.view, &self.search.text, sort.as_ref().map(|(c, d)| (c.as_str(), *d)), &mut self.browser, browse, &extra);
         self.row_keys = rows::keys(&self.rows);
+        self.albums = if self.view == View::Albums { albums::list(&self.lib, &self.rows) } else { Vec::new() };
         self.search_hint = query::Search::new(&self.search.text).hint;
         // The browser lists show their choice, All when a choice fell away.
         let pick = |c: &Option<String>| c.as_ref().map_or_else(|| "all".to_string(), |v| format!("v{v}"));
@@ -547,11 +559,12 @@ impl State {
                     // song, not the notice, so show it in a dialog to be read and dismissed.
                     if self.dialog.is_none() {
                         self.dialog = Some(dialogs::Dialog::Notice(format!(
-                            "{message}\n\nTheir tags changed in the library only. Check that the files are writable and not open in another program."
+                            "{message}\n\nWhat couldn't be saved changed in the library only. If the files should take it, check that they're writable and not open in another program."
                         )));
                     }
                 }
                 self.art.forget();
+                    self.covers.forget();
                 self.request_art();
             }
             Job::TagsChanged(fresh) => {
@@ -573,6 +586,7 @@ impl State {
                     self.changed();
                     self.refresh();
                     self.art.forget();
+                    self.covers.forget();
                     self.request_art();
                 }
             }
@@ -608,6 +622,7 @@ impl State {
                 self.notice = Some(format!("Measured {n} {}.", if n == 1 { "song" } else { "songs" }));
                 self.tell_failures("Couldn't measure", &failed);
             }
+            Job::Covers(found) => self.covers.arrived(self.art.cache(), found),
             Job::Lyrics(id, words) => lyricspane::arrived(self, id, words),
             Job::ScrobbleFailed(e) => self.prefs.status = Some(format!("Not every scrobble was sent ({e}).")),
         }
@@ -816,6 +831,10 @@ fn init() -> State {
         view: View::Music,
         rows: Vec::new(),
         row_keys: Vec::new(),
+        albums: Vec::new(),
+        covers: albums::Covers::default(),
+        main_w: Cell::new(970.0),
+        awake: false,
         party_rows: Vec::new(),
         table: TableState::new().key("tracks").multi_select(true),
         table_party: TableState::new().key("party").multi_select(true),
@@ -1023,6 +1042,11 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed |= s.now != before;
     }
     changed |= lyricspane::follow(s, tx);
+    albums::fetch(s);
+    let awake = s.live && s.settings.awake && s.now.is_some_and(|n| n.playing);
+    if awake != std::mem::replace(&mut s.awake, awake) {
+        desktop::keep_awake(awake);
+    }
     if let Some(m) = &mut s.measuring {
         let done = m.done.load(Ordering::Relaxed);
         changed |= done != std::mem::replace(&mut m.shown, done);
@@ -1079,6 +1103,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.settings.dark(cx.system_dark());
     cx.zoom(s.settings.text_size);
     let k = &kit(&s.settings, dark);
+    if let Some([w, _]) = cx.layout_size("main") {
+        s.main_w.set(w);
+    }
     let mut layer = Vec::new();
     let top = lcd::bar(s, k, cx, &mut layer);
     let main = match s.view {
@@ -1127,6 +1154,7 @@ fn main() {
                 s.settings.rename_pattern = "/music/<artist>/<album>/<tracknumber>. <title>".into();
                 filesdialog::open(s, filesdialog::Tool::Rename);
             }),
+            ("albums", |s: &mut State| s.select_view(View::Albums)),
             ("bookmarks", dialogs::open_bookmarks),
             ("query", |s: &mut State| {
                 s.search = TextEdit::new("&(genre = |(rock, pop), #(rating >= 3))");

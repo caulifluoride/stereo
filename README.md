@@ -11,6 +11,7 @@ A music player in the spirit of iTunes 4 to 7, Party Shuffle included, drawn wit
   choose (year, composer, performer, conductor, grouping, folder or kind).
 - **Search** matches every word in the name, artist, album, genre or composer, accents or not,
   and understands [queries](#searching) for more than words can say.
+- **Albums** (Ctrl+J): every album by its cover; click one for its songs.
 - **Playlists** you make, rename and fill from a right-click, and **smart playlists**: Top 25
   Most Played, My Top Rated, Recently Added and Recently Played. Playlists can be reordered with
   the keyboard, shuffled, rid of repeats, and copied to a folder with their songs.
@@ -35,6 +36,8 @@ A music player in the spirit of iTunes 4 to 7, Party Shuffle included, drawn wit
   the song when they're timed. **Bookmarks** mark places in a song.
 - **Rename Files** from their tags, take **Tags from File Names**, and **Number Tracks**, each
   showing what it will do first.
+- **Commands of your own** on a right-click: a program to run on a song's file, or a page to look
+  it up on. **Show This Artist** and **Show This Album** are there too.
 - **Control from the terminal**: `stereo --next`, `stereo --status` and [more](#from-the-terminal).
 - **Get Info**: edit tags and artwork for one song or many; changes are written to the files.
 - **Media keys** and the desktop's media controls (MPRIS on Linux), and an optional
@@ -43,7 +46,7 @@ A music player in the spirit of iTunes 4 to 7, Party Shuffle included, drawn wit
 - **Folders are watched**: new songs join the library by themselves; **Find Missing Files**,
   **Show Duplicates**, **Show in File Manager**, **import and export** of playlists
   (M3U and XSPF, and PLS in), and a **sleep
-  timer**.
+  timer**. On Linux, the computer can be kept awake while music plays.
 - **Settings** (Ctrl+,): which columns show, row height, text size, accent colour, how plays
   and skips count, what happens at launch, and the sizes of the built-in smart playlists.
 
@@ -279,6 +282,7 @@ stereo --enqueue 'album = "Harbor Lights"'
 - `src/filetools.rs`, `src/filesdialog.rs`: renaming, tags from names, numbering, copying.
 - `src/audio.rs`: the playback thread (rodio and symphonia). `src/dsp.rs`: levelling, equaliser and
   effects. `src/gains.rs`: measuring loudness.
+- `src/albums.rs`: the covers. `src/commands.rs`: the user's commands.
 - `src/lyrics.rs`, `src/lyricspane.rs`: lyrics. `src/remote.rs`: control from the terminal.
 - `src/lcd.rs`, `src/sidebar.rs`, `src/lists.rs`, `src/partyview.rs`, `src/menus.rs`,
   `src/dialogs.rs`, `src/keys.rs`: the window.

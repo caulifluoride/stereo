@@ -6,6 +6,7 @@
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog as KitDialog, IconButton, IconButtonVariant, Kit, ScrollBar, SegmentedControl, Switch, TextInput};
 
+use crate::commands::Command;
 use crate::dialogs::Dialog;
 use crate::queue::ShuffleBy;
 use crate::rows::PANES;
@@ -44,6 +45,8 @@ pub struct Fields {
     pub lastfm_user: TextEdit,
     pub lastfm_password: TextEdit,
     pub listenbrainz: TextEdit,
+    /// Each command's name and line.
+    pub commands: Vec<(TextEdit, TextEdit)>,
     /// What the last sign-in or scrobble had to say.
     pub status: Option<String>,
 }
@@ -56,10 +59,43 @@ pub fn open(s: &mut State, tab: Tab) {
         lastfm_user: TextEdit::new(f.user.clone()),
         lastfm_password: TextEdit::new(""),
         listenbrainz: TextEdit::new(s.settings.listenbrainz.clone()),
+        commands: s.settings.commands.iter().map(|c| (TextEdit::new(c.name.clone()), TextEdit::new(c.line.clone()))).collect(),
         status: s.prefs.status.take(),
     };
     s.menu = None;
     s.dialog = Some(Dialog::Settings(tab));
+}
+
+/// Takes the commands as they're typed.
+fn commands_changed(s: &mut State) {
+    let list = s.prefs.commands.iter().map(|(n, l)| Command { name: n.text.clone(), line: l.text.clone() }).collect();
+    set(s, |st| st.commands = list);
+}
+
+fn commands(s: &State, k: &Kit) -> El {
+    let mut out = col().key("commands").gap(6.0);
+    for (i, (name, line)) in s.prefs.commands.iter().enumerate() {
+        let input = |edit: &TextEdit, label: &str, w: f32, second: bool| TextInput::new(edit).label(label).placeholder(label).width(Some(w))
+            .on_edit(move |s: &mut State| match s.prefs.commands.get_mut(i) {
+                Some((_, l)) if second => l,
+                Some((n, _)) => n,
+                None => &mut s.scratch,
+            })
+            .on_change(|s: &mut State, _| commands_changed(s))
+            .build(k).key(if second { "line" } else { "name" });
+        out = out.child(row().key(format!("command-{i}")).gap(6.0).center_y()
+            .child(input(name, "Name", 120.0, false))
+            .child(input(line, "Command or link", 230.0, true))
+            .child(IconButton::new(&icons::MINUS).variant(IconButtonVariant::GhostMuted).label("Remove command").help("Remove command").on_press(move |s: &mut State| {
+                if i < s.prefs.commands.len() {
+                    s.prefs.commands.remove(i);
+                }
+                commands_changed(s);
+            }).build(k).key("remove")));
+    }
+    out.child(row().child(Button::new("Add Command").icon(&icons::PLUS).variant(ButtonVariant::Outline).control_size(ControlSize::Small).on_press(|s: &mut State| {
+        s.prefs.commands.push(Default::default());
+    }).build(k).key("command-add")))
 }
 
 /// Changes a setting, saves, and applies what it touches.
@@ -91,6 +127,11 @@ fn general(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(line(k, "notify", "Notifications",
             Switch::new(st.notify).label("Show the song when it changes").on_toggle(|s: &mut State| set(s, |st| st.notify = !st.notify)).build(k),
             notify_note))
+        .child(line(k, "awake", "Sleep",
+            Switch::new(st.awake).label("Keep the computer awake while playing").on_toggle(|s: &mut State| set(s, |st| st.awake = !st.awake)).build(k),
+            if cfg!(target_os = "linux") { None } else { Some("On Linux only, for now.") }))
+        .child(line(k, "commands-row", "Commands", commands(s, k),
+            Some("In the menu on a right-click. Tags fill in: <artist>, <title>, <filename>. A command runs once for each song.")))
         .child(heading(k, "Play counts"))
         .child(line(k, "plays", "Count a play", pick(s, k, layer, "pref-plays", "Count a play",
             &strings(&["When the song ends", "Halfway through", "Halfway, or after 4 minutes"]),

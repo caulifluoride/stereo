@@ -62,7 +62,8 @@ impl Art {
             return;
         };
         if self.painted {
-            self.image = Some(paint(cache, &t.album));
+            let (w, h, px) = paint(&t.album);
+            self.image = Some(cache.rgba(w, h, px));
             return;
         }
         let ask = Ask { path: t.path.clone(), artist: t.album_artist_or_artist().to_string(), album: t.album.clone(), online };
@@ -71,6 +72,11 @@ impl Art {
             let file = b.as_deref().and_then(keep_showing);
             (a.path, b, file)
         });
+    }
+
+    /// The cache pictures are decoded in, once there is one.
+    pub fn cache(&self) -> Option<&ImageCache> {
+        self.cache.as_ref()
     }
 
     /// Looks again at the song showing, as after its artwork changed.
@@ -139,7 +145,7 @@ fn album_files(artist: &str, album: &str) -> Option<(PathBuf, PathBuf)> {
     Some((dir.join(format!("album-{key:016x}.img")), dir.join(format!("album-{key:016x}.none"))))
 }
 
-fn cached_cover(artist: &str, album: &str) -> Option<Vec<u8>> {
+pub fn cached_cover(artist: &str, album: &str) -> Option<Vec<u8>> {
     let (img, _) = album_files(artist, album)?;
     std::fs::read(img).ok()
 }
@@ -223,7 +229,7 @@ fn lookup(artist: &str, album: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A cover for `album`: a soft two-colour gradient with rings, its hues from the name.
-fn paint(cache: &ImageCache, album: &str) -> Image {
+pub fn paint(album: &str) -> (u32, u32, Vec<u8>) {
     const N: usize = 128;
     let h = album.bytes().fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619));
     let hue = |n: u32| f32::from((n % 360) as u16) / 360.0;
@@ -243,7 +249,7 @@ fn paint(cache: &ImageCache, album: &str) -> Image {
             px[i + 3] = 255;
         }
     }
-    cache.rgba(N as u32, N as u32, px)
+    (N as u32, N as u32, px)
 }
 
 fn rgb(h: f32, s: f32, l: f32) -> [f32; 3] {

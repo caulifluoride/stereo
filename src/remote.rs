@@ -111,14 +111,20 @@ fn socket() -> Option<PathBuf> {
     }
 }
 
+/// Prints, minding nothing if whoever was reading has gone, as `head` does.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
 /// Runs the command in the arguments, if there is one, and returns the exit code.
 pub fn run(args: &[String]) -> Option<i32> {
     if args.first().is_some_and(|a| a == "--help" || a == "-h") {
-        print!("{HELP}");
+        say(HELP);
         return Some(0);
     }
     if args.first().is_some_and(|a| a == "--version") {
-        println!("stereo {}", env!("CARGO_PKG_VERSION"));
+        say(concat!("stereo ", env!("CARGO_PKG_VERSION"), "\n"));
         return Some(0);
     }
     if let Err(e) = parse(args)? {
@@ -127,7 +133,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     Some(match send(args) {
         Ok(answer) => {
-            print!("{answer}");
+            say(&answer);
             0
         }
         Err(e) => {

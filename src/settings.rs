@@ -311,6 +311,10 @@ pub struct Settings {
     /// What the column browser's lists are of, left to right (see [`crate::rows::PANES`]).
     pub panes: Vec<String>,
     pub lyrics: bool,
+    /// Keep the computer from going to sleep while a song plays.
+    pub awake: bool,
+    /// The user's own commands on songs.
+    pub commands: Vec<crate::commands::Command>,
     /// Rename Files' pattern, and Tags from File Names'.
     pub rename_pattern: String,
     pub names_pattern: String,
@@ -359,6 +363,8 @@ impl Default for Settings {
             extra_columns: Vec::new(),
             panes: ["genre", "artist", "album"].map(String::from).to_vec(),
             lyrics: false,
+            awake: false,
+            commands: crate::commands::first(),
             rename_pattern: "<tracknumber|<tracknumber>. ><title>".into(),
             names_pattern: "<artist>/<album>/<tracknumber>. <title>".into(),
             clean: crate::filetools::Clean::default(),

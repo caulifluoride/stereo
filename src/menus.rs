@@ -8,6 +8,7 @@ use rand::seq::SliceRandom;
 use rune::{El, FileDialogOptions, PointerPress, Tx};
 use rune_kit::{IconButton, IconButtonVariant, Kit, MenuItem, context_menu};
 
+use crate::commands;
 use crate::dialogs::Dialog;
 use crate::filesdialog::{self, Tool};
 use crate::library::TrackId;
@@ -104,7 +105,26 @@ pub fn wrap(s: &State, k: &Kit, pane: El, layer: &mut Vec<El>) -> El {
             add_to_playlist(s, id, &ids);
         }));
     }
-    m = m.separator()
+    m = m.separator();
+    // For the first song selected, as in other players.
+    if let Some(t) = sel.first().and_then(|&id| s.lib.get(id)) {
+        let (artist, album, by) = (t.artist.clone(), t.album.clone(), t.album_artist_or_artist().to_string());
+        m = m
+            .item(MenuItem::new("Show This Artist").disabled(artist.is_empty()).on_select(move |s: &mut State| crate::albums::show_artist(s, &artist)))
+            .item(MenuItem::new("Show This Album").disabled(album.is_empty()).on_select(move |s: &mut State| crate::albums::show_album(s, &album, &by)))
+            .separator();
+    }
+    if s.settings.commands.iter().any(|c| !c.name.trim().is_empty()) {
+        for c in s.settings.commands.iter().filter(|c| !c.name.trim().is_empty()) {
+            let line = c.line.clone();
+            m = m.item(MenuItem::new(c.name.clone()).disabled(n == 0).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                close(s);
+                run_command(s, &line, tx);
+            }));
+        }
+        m = m.separator();
+    }
+    m = m
         .item(MenuItem::new("Get Info").shortcut("Ctrl+I").on_select(|s: &mut State| {
             close(s);
             crate::info::open(s);
@@ -141,6 +161,24 @@ pub fn wrap(s: &State, k: &Kit, pane: El, layer: &mut Vec<El>) -> El {
         })),
     };
     fill(m.on_close(close).build(k, layer))
+}
+
+/// Runs one of the user's commands on each song selected.
+fn run_command(s: &mut State, line: &str, tx: &mut Tx) {
+    let ids = s.selected_tracks();
+    let result = {
+        let cx = crate::tags::Ctx::new(&s.lib);
+        ids.iter().take(commands::MOST).filter_map(|&id| s.lib.get(id)).try_for_each(|t| match commands::fill(line, t, &cx)? {
+            commands::Run::Open(url) => tx.open_url(&url).map_err(|e| e.to_string()),
+            commands::Run::Program(args) => commands::start(&args),
+        })
+    };
+    if let Err(e) = result {
+        s.notice = Some(format!("That command didn't work: {e}"));
+        s.dialog = Some(Dialog::Notice(format!("That command didn't work: {e}\n\n{line}")));
+    } else if ids.len() > commands::MOST {
+        s.notice = Some(format!("Ran on the first {} songs selected.", commands::MOST));
+    }
 }
 
 /// A context menu's trigger wraps its pane in a row of its own; it fills where the pane did.

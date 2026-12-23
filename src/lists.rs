@@ -224,6 +224,7 @@ fn browse_id(list: &[String], i: usize) -> Cow<'_, str> {
 fn empty(k: &Kit, s: &State) -> El {
     let (title, body) = match s.view {
         View::Music if s.scan.is_some() && s.search.text.is_empty() => ("Importing your music…".to_string(), format!("{} songs so far", s.scanned)),
+        View::Albums if s.search.text.is_empty() => ("No albums yet".into(), "Songs with an album in their tags show here by its cover.".into()),
         View::Music if s.search.text.is_empty() => (
             "Your library is empty".into(),
             "Drop a folder of music here, or choose Add Folder to Library from the menu at the top right.".into(),
@@ -256,6 +257,12 @@ pub fn view(s: &State, k: &Kit) -> El {
     }
     if s.rows.is_empty() {
         return out.child(empty(k, s));
+    }
+    if s.view == View::Albums {
+        if s.albums.is_empty() {
+            return out.child(empty(k, s));
+        }
+        return out.child(crate::albums::view(s, k));
     }
     out.child(tracks_table(s, k))
 }
