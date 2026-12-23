@@ -7,29 +7,42 @@ A music player in the spirit of iTunes 4 to 7, Party Shuffle included, drawn wit
 
 - **The library**: songs read from your music folders (MP3, FLAC, Ogg Vorbis, Opus, AAC/M4A,
   ALAC, WAV, AIFF), with their tags and artwork, in a sortable, resizable list.
-- **The column browser** narrows the list by genre, artist and album; **search** matches every
-  word in the title, artist, album or genre.
+- **The column browser** narrows the list by genre, artist and album, or by up to four lists you
+  choose (year, composer, performer, conductor, grouping, folder or kind).
+- **Search** matches every word in the name, artist, album, genre or composer, accents or not,
+  and understands [queries](#searching) for more than words can say.
 - **Playlists** you make, rename and fill from a right-click, and **smart playlists**: Top 25
-  Most Played, My Top Rated, Recently Added and Recently Played.
+  Most Played, My Top Rated, Recently Added and Recently Played. Playlists can be reordered with
+  the keyboard, shuffled, rid of repeats, and copied to a folder with their songs.
 - **Ratings and play counts**: click the stars to rate; a song that plays to its end counts a
-  play, and one skipped early counts a skip.
-- **Shuffle and repeat** (off, all, one), and the song that was playing comes back, paused,
+  play, and one skipped early counts a skip. Ratings can also follow how songs are played.
+- **Shuffle and repeat** (off, all, one). Shuffle can lean toward higher-rated or less-played
+  songs, or play whole albums, and one-star songs can be left out; the song that was playing comes back, paused,
   next time.
 - **The LCD** shows the song playing with a scrubber; double-click it to jump to the song.
 - **Artwork** of the selected or playing song under the sidebar, looked up on MusicBrainz and
   the Cover Art Archive for albums without any, if you turn that on.
 - **Smart playlists of your own**: rules on name, artist, genre, rating, plays, skips, time,
-  last played or date added, matched all or any, with a limit ("25 songs by most played").
+  last played, date added and more, or any search, matched all or any, with a limit ("25 songs by most played").
   More built in: Never Played, Often Skipped, Forgotten Favourites.
 - **Up Next**: Play Next and Add to Up Next from a right-click, outside Party Shuffle.
+  It's kept for next time.
 - **Gapless playback, crossfades** (up to 12 seconds), **Sound Check** from ReplayGain tags,
-  and a **ten-band equaliser** with iTunes' presets.
+  and a **ten-band equaliser** with iTunes' presets. **Measure Loudness** writes ReplayGain tags
+  into songs without them. **Effects**: crossfeed for headphones, a compressor, mono, and taking
+  out the singer.
+- **Lyrics** beside the list, from the song's tags or an `.lrc` or `.txt` file next to it, following
+  the song when they're timed. **Bookmarks** mark places in a song.
+- **Rename Files** from their tags, take **Tags from File Names**, and **Number Tracks**, each
+  showing what it will do first.
+- **Control from the terminal**: `stereo --next`, `stereo --status` and [more](#from-the-terminal).
 - **Get Info**: edit tags and artwork for one song or many; changes are written to the files.
 - **Media keys** and the desktop's media controls (MPRIS on Linux), and an optional
   notification when the song changes.
 - **Scrobbling** to Last.fm and ListenBrainz.
 - **Folders are watched**: new songs join the library by themselves; **Find Missing Files**,
-  **Show Duplicates**, **Show in File Manager**, M3U **import and export**, and a **sleep
+  **Show Duplicates**, **Show in File Manager**, **import and export** of playlists
+  (M3U and XSPF, and PLS in), and a **sleep
   timer**.
 - **Settings** (Ctrl+,): which columns show, row height, text size, accent colour, how plays
   and skips count, what happens at launch, and the sizes of the built-in smart playlists.
@@ -210,12 +223,50 @@ thread. Settings (theme, volume, shuffle, repeat, panes) go to Rune's `prefs.jso
 | Return or double-click | Play the selected song |
 | Ctrl+1 … Ctrl+5, Ctrl+0 | Rate the selection, or clear its rating |
 | Delete | Remove the selection from the playlist or Party Shuffle (or, in Music, from the library) |
-| Alt+Up / Alt+Down | Move a Party Shuffle song |
+| Alt+Up / Alt+Down | Move songs in a playlist, Up Next or Party Shuffle |
 | Ctrl+F, Ctrl+L | Search; go to the song playing |
 | Ctrl+N, Ctrl+O | New playlist; add a folder |
 | Ctrl+B, Ctrl+G, Ctrl+P | Browser, artwork, Party Shuffle |
+| Ctrl+Y, Ctrl+D | Lyrics; bookmarks in the song playing |
 
 On macOS, Cmd takes Ctrl's place.
+
+## Searching
+
+Plain words find songs that have them all. For more, the search field takes the query language
+Quod Libet uses, and **Save Search as Smart Playlist** keeps one:
+
+| Search | Finds |
+| --- | --- |
+| `artist = beatles` | songs whose artist has "beatles" in it |
+| `artist, composer = lennon` | either tag |
+| `title = "Help!"` | exactly that name |
+| `title = /^the /` | a regular expression; a `c` after it minds case, a `d` ignores accents |
+| `genre != jazz` | everything else |
+| `&(genre = rock, #(year < 1980))` | both; `\|(a, b)` is either, `!a` not |
+| `#(rating >= 4)`, `#(2:00 < length < 3:00)` | numbers and times |
+| `#(added < 2 weeks)`, `#(lastplayed > 1 year)` | how long ago |
+| `#(plays > skips * 2)` | sums |
+| `@(saved: Name)`, `@(missing: genre)` | a smart playlist's songs; songs without a tag |
+
+Rename Files and `--print-playing` take patterns: `<artist> - <title>` fills in tags,
+`<album|<album>|No Album>` gives something else for songs without one, and
+`<<albumartist>||<artist>>` is the first there is.
+
+## From the terminal
+
+With Stereo running (on Linux and macOS):
+
+```sh
+stereo --play-pause              # also --play, --pause, --stop, --next, --previous
+stereo --volume +10              # --seek 1:30, --shuffle toggle, --repeat all, --rate 5
+stereo --status
+stereo --print-playing '<artist> - <title>'
+stereo --print-query '#(rating = 5)'
+stereo --enqueue 'album = "Harbor Lights"'
+```
+
+`stereo --help` lists them all.
 
 ## Layout
 
@@ -224,7 +275,11 @@ On macOS, Cmd takes Ctrl's place.
 - `src/party.rs`: Party Shuffle's list and picks. `src/queue.rs`: shuffle and repeat elsewhere.
 - `src/library.rs`: tracks, playlists, tag reading and folder scans. `src/rows.rs`: what the
   list shows (sources, smart playlists, browser, search, sort).
-- `src/audio.rs`: the playback thread (rodio and symphonia).
+- `src/query.rs`: the search language. `src/pattern.rs`: tag patterns. `src/tags.rs`: tags by name.
+- `src/filetools.rs`, `src/filesdialog.rs`: renaming, tags from names, numbering, copying.
+- `src/audio.rs`: the playback thread (rodio and symphonia). `src/dsp.rs`: levelling, equaliser and
+  effects. `src/gains.rs`: measuring loudness.
+- `src/lyrics.rs`, `src/lyricspane.rs`: lyrics. `src/remote.rs`: control from the terminal.
 - `src/lcd.rs`, `src/sidebar.rs`, `src/lists.rs`, `src/partyview.rs`, `src/menus.rs`,
   `src/dialogs.rs`, `src/keys.rs`: the window.
 

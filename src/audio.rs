@@ -163,22 +163,26 @@ struct Fade {
 }
 
 fn open(song: &Song, tone: &Arc<Tone>) -> Result<Dsp<Box<dyn Source + Send>>, String> {
-    let f = std::fs::File::open(&song.path).map_err(|e| e.to_string())?;
+    Ok(Dsp::new(decode(&song.path)?, tone.clone(), read_levels(&song.path)))
+}
+
+/// A file's samples, just as they are.
+pub fn decode(path: &Path) -> Result<Box<dyn Source + Send>, String> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let mut b = Decoder::builder().with_data(std::io::BufReader::new(f)).with_byte_len(len).with_seekable(true);
-    if let Some(ext) = song.path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         b = b.with_hint(ext);
     }
-    let d: Box<dyn Source + Send> = match b.build() {
-        Ok(d) => Box::new(d),
+    match b.build() {
+        Ok(d) => Ok(Box::new(d)),
         // Symphonia has no Opus decoder of its own.
-        Err(DecoderError::UnrecognizedFormat) => match crate::opus::Opus::open(&song.path)? {
-            Some(o) => Box::new(o),
-            None => return Err(unsupported(&song.path)),
+        Err(DecoderError::UnrecognizedFormat) => match crate::opus::Opus::open(path)? {
+            Some(o) => Ok(Box::new(o)),
+            None => Err(unsupported(path)),
         },
-        Err(e) => return Err(e.to_string()),
-    };
-    Ok(Dsp::new(d, tone.clone(), read_levels(&song.path)))
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Why symphonia found no decoder for a file. rodio reports every such file as "format not

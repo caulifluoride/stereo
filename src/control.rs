@@ -14,8 +14,9 @@ use rune::Tx;
 use crate::State;
 use crate::library::{TrackId, now};
 use crate::party::{Candidate, Source};
-use crate::queue::{Queue, Repeat};
+use crate::queue::{Mixer, Queue, Repeat};
 use crate::rows::{Extra, View};
+use crate::settings::Gain;
 
 /// The song loaded in the player.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +107,7 @@ impl State {
         self.now = Some(Now::new(id, self.token, play, party, t.duration));
         self.preload = None;
         self.pos = at;
+        self.apply_playback();
         self.request_art();
         self.publish_time();
         if play {
@@ -119,6 +121,11 @@ impl State {
         if let Some(n) = &mut self.now {
             n.started = now().saturating_sub(self.pos as u64);
             n.announced = true;
+            let id = n.track;
+            if let Some(t) = self.lib.get_mut(id) {
+                t.last_started = Some(now());
+                self.changed();
+            }
         }
         let Some(t) = self.now.and_then(|n| self.lib.get(n.track)) else { return };
         if self.live && self.settings.notify {
@@ -178,7 +185,12 @@ impl State {
     pub fn apply_playback(&self) {
         let st = &self.settings;
         self.engine.transition(st.crossfade, st.gapless);
-        self.engine.tone(crate::dsp::ToneSettings { gain: st.gain, preamp: st.preamp, eq_on: st.eq_on, eq: st.eq });
+        let gain = match st.gain {
+            Gain::Auto if self.now.is_some_and(|n| n.party) || st.shuffle && st.shuffle_by != crate::queue::ShuffleBy::Albums => Gain::Track,
+            Gain::Auto => Gain::Album,
+            g => g,
+        };
+        self.engine.tone(crate::dsp::ToneSettings { gain, fallback: st.fallback, effects: st.effects, preamp: st.preamp, eq_on: st.eq_on, eq: st.eq });
     }
 
     /// Starts row `i` of the track list, the rest of the list queued after it.
@@ -192,8 +204,21 @@ impl State {
             self.up_next_changed();
             return;
         }
-        self.queue = Queue::start(self.rows.clone(), i, self.settings.shuffle, &mut self.rng);
+        self.start_queue(i);
         self.load(id, false, true, 0.0);
+    }
+
+    /// Queues the list showing, from row `i` on.
+    pub fn start_queue(&mut self, i: usize) {
+        let mut list = self.rows.clone();
+        let mut at = i;
+        if self.settings.skip_disliked {
+            let keep = |j: usize| j == i || self.lib.get(self.rows[j]).is_none_or(|t| t.rating != 1);
+            at = (0..i).filter(|&j| keep(j)).count();
+            list = (0..self.rows.len()).filter(|&j| keep(j)).map(|j| self.rows[j]).collect();
+        }
+        let mix = self.settings.shuffle.then_some(Mixer { by: self.settings.shuffle_by, lib: &self.lib });
+        self.queue = Queue::start(list, at, mix, &mut self.rng);
     }
 
     /// Starts the Party Shuffle entry `serial`.
@@ -258,6 +283,9 @@ impl State {
             && let Some(t) = self.lib.get_mut(n.track)
         {
             t.skips += 1;
+            if self.settings.auto_rate {
+                t.nudge_rating(false);
+            }
             self.changed();
             self.refresh_smart();
         }
@@ -267,6 +295,9 @@ impl State {
         if let Some(t) = self.lib.get_mut(id) {
             t.plays += 1;
             t.last_played = Some(now());
+            if self.settings.auto_rate {
+                t.nudge_rating(true);
+            }
         }
         self.changed();
         self.refresh_smart();
@@ -312,6 +343,7 @@ impl State {
             id
         } else if !self.up_next.is_empty() {
             let id = self.up_next.remove(0);
+            self.changed();
             if self.view == View::UpNext {
                 self.refresh();
             }
@@ -391,6 +423,7 @@ impl State {
     }
 
     pub fn up_next_changed(&mut self) {
+        self.changed();
         if self.view == View::UpNext {
             self.refresh();
         }
@@ -440,12 +473,25 @@ impl State {
 
     pub fn toggle_shuffle(&mut self) {
         self.settings.shuffle = !self.settings.shuffle;
+        self.reorder();
+    }
+
+    /// Shuffles another way, turning Shuffle on.
+    pub fn shuffle_by(&mut self, by: crate::queue::ShuffleBy) {
+        self.settings.shuffle_by = by;
+        self.settings.shuffle = true;
+        self.reorder();
+    }
+
+    /// Puts what's left to play in the order Shuffle says.
+    fn reorder(&mut self) {
         if self.settings.shuffle {
-            self.queue.shuffle(&mut self.rng);
+            self.queue.shuffle(Mixer { by: self.settings.shuffle_by, lib: &self.lib }, &mut self.rng);
         } else {
             self.queue.unshuffle();
         }
         self.settings_changed();
+        self.apply_playback();
         self.sync_preload();
     }
 
@@ -587,9 +633,7 @@ impl State {
         }
         if !self.rows.contains(&n.track) {
             self.search = rune::TextEdit::new("");
-            self.browser.genre = None;
-            self.browser.artist = None;
-            self.browser.album = None;
+            self.browser.clear();
             self.select_view(View::Music);
             self.refresh();
         }

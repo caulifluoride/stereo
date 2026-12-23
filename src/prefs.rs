@@ -7,6 +7,8 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog as KitDialog, IconButton, IconButtonVariant, Kit, ScrollBar, SegmentedControl, Switch, TextInput};
 
 use crate::dialogs::Dialog;
+use crate::queue::ShuffleBy;
+use crate::rows::PANES;
 use crate::settings::{Accent, COLUMNS, Density, EQ_BANDS, EQ_PRESETS, Gain, Launch, PlayCount, Settings, SkipCount, Theme};
 use crate::widgets::{heading, line, pick, slider};
 use crate::{State, icons};
@@ -100,6 +102,9 @@ fn general(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             skips.iter().position(|&p| p == st.skip_count).unwrap_or(0), 260.0,
             move |s, i| set(s, |st| st.skip_count = skips[i])),
             Some("The first two seconds never count, so a quick look doesn't.")))
+        .child(line(k, "auto-rate", "Automatic ratings",
+            Switch::new(st.auto_rate).label("Rate songs by how they're played").on_toggle(|s: &mut State| set(s, |st| st.auto_rate = !st.auto_rate)).build(k),
+            Some("Each play moves a song's rating up a little and each skip moves it down, including ratings you gave.")))
 }
 
 const EQ_KEYS: [&str; 10] = ["eq-0", "eq-1", "eq-2", "eq-3", "eq-4", "eq-5", "eq-6", "eq-7", "eq-8", "eq-9"];
@@ -118,7 +123,17 @@ fn playback_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let fade = row().gap(10.0).center_y()
         .child(slider(k, "crossfade", "Crossfade", st.crossfade, 0.0, 12.0, 0.5, 220.0, |s, v| playback(s, |st| st.crossfade = v)))
         .child(value(if st.crossfade < 0.5 { "Off".into() } else { format!("{:.1} s", st.crossfade) }));
-    let gains = [Gain::Off, Gain::Track, Gain::Album];
+    let gains = [Gain::Off, Gain::Track, Gain::Album, Gain::Auto];
+    let orders = [ShuffleBy::Songs, ShuffleBy::Rated, ShuffleBy::Unplayed, ShuffleBy::Albums];
+    let fallback = row().gap(10.0).center_y()
+        .child(slider(k, "fallback", "Songs without tags", st.fallback, -12.0, 12.0, 0.5, 220.0, |s, v| playback(s, |st| st.fallback = v)))
+        .child(value(db(st.fallback)));
+    let effect = |key: &'static str, label: &str, on: bool, flip: fn(&mut Settings)| Checkbox::new(on).label(label).on_toggle(move |s: &mut State| playback(s, flip)).build(k).key(key);
+    let effects = col().gap(6.0)
+        .child(effect("fx-crossfeed", "Crossfeed, for headphones", st.effects.crossfeed, |st| st.effects.crossfeed = !st.effects.crossfeed))
+        .child(effect("fx-compress", "Even out loud and quiet", st.effects.compress, |st| st.effects.compress = !st.effects.compress))
+        .child(effect("fx-mono", "Mono", st.effects.mono, |st| st.effects.mono = !st.effects.mono))
+        .child(effect("fx-karaoke", "Take out the singer", st.effects.karaoke, |st| st.effects.karaoke = !st.effects.karaoke));
     let preamp = row().gap(10.0).center_y()
         .child(slider(k, "preamp", "Preamp", st.preamp, -12.0, 12.0, 0.5, 220.0, |s, v| playback(s, |st| st.preamp = v)))
         .child(value(db(st.preamp)));
@@ -136,6 +151,19 @@ fn playback_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let crossfading = st.crossfade >= 0.5;
     col().gap(14.0)
+        .child(line(k, "shuffle-by", "Shuffle", pick(s, k, layer, "pref-shuffle", "Shuffle",
+            &strings(&["Songs, evenly", "Higher-rated songs sooner", "Less-played songs sooner", "Whole albums"]),
+            orders.iter().position(|&o| o == st.shuffle_by).unwrap_or(0), 260.0,
+            move |s, i| {
+                if s.settings.shuffle {
+                    s.shuffle_by(orders[i]);
+                } else {
+                    set(s, |st| st.shuffle_by = orders[i]);
+                }
+            }), None))
+        .child(line(k, "skip-disliked", "One-star songs",
+            Switch::new(st.skip_disliked).label("Leave them out").on_toggle(|s: &mut State| set(s, |st| st.skip_disliked = !st.skip_disliked)).build(k),
+            Some("They still play when you start them yourself. Takes effect from the next list you play.")))
         .child(line(k, "crossfade-row", "Crossfade songs", fade, Some("Each song fades into the next over this long.")))
         .child(line(k, "gapless", "Gapless playback",
             Switch::new(st.gapless && !crossfading).label("Start the next song with no gap").disabled(crossfading)
@@ -143,11 +171,14 @@ fn playback_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Some(if crossfading { "Off while songs crossfade." } else { "For live albums and DJ mixes that run from one song into the next." })))
         .child(heading(k, "Volume levelling"))
         .child(line(k, "gain", "Sound Check", pick(s, k, layer, "pref-gain", "Sound Check",
-            &strings(&["Off", "Each song at the same volume", "Each album at the same volume"]),
+            &strings(&["Off", "Each song at the same volume", "Each album at the same volume", "By album, or by song when shuffled"]),
             gains.iter().position(|&g| g == st.gain).unwrap_or(0), 260.0,
             move |s, i| playback(s, |st| st.gain = gains[i])),
-            Some("From the songs' ReplayGain tags; songs without them play as they are.")))
+            Some("From the songs' ReplayGain tags. Measure Loudness, in the menus, gives songs theirs.")))
         .child(line(k, "preamp-row", "Preamp", preamp, None))
+        .child(line(k, "fallback-row", "Songs without tags", fallback, None))
+        .child(heading(k, "Effects"))
+        .child(line(k, "effects", "Effects", effects, None))
         .child(heading(k, "Equaliser"))
         .child(line(k, "eq-on", "Equaliser",
             Switch::new(st.eq_on).label("Shape the sound").on_toggle(|s: &mut State| playback(s, |st| st.eq_on = !st.eq_on)).build(k), None))
@@ -192,13 +223,25 @@ fn library_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut cols = row().key("columns").w(330.0).flex_wrap().gap(6.0);
     for (id, name) in COLUMNS {
         let id = *id;
-        cols = cols.child(el().w(160.0).child(Checkbox::new(st.shows(id)).label(*name).on_toggle(move |s: &mut State| set(s, |st| {
-            if st.shows(id) {
-                st.hidden_columns.push(id.to_string());
-            } else {
-                st.hidden_columns.retain(|c| c != id);
-            }
-        })).build(k).key(format!("col-{id}"))));
+        cols = cols.child(el().w(160.0).child(Checkbox::new(st.shows(id)).label(*name).on_toggle(move |s: &mut State| set(s, |st| st.flip_column(id))).build(k).key(format!("col-{id}"))));
+    }
+    let mut pane_names = vec!["None".to_string()];
+    pane_names.extend(PANES.iter().map(|(_, title, _)| title.to_string()));
+    let mut panes = row().key("panes").w(330.0).flex_wrap().gap(6.0);
+    for (i, key) in ["pref-pane-0", "pref-pane-1", "pref-pane-2", "pref-pane-3"].into_iter().enumerate() {
+        let now = st.panes.get(i).and_then(|p| PANES.iter().position(|(id, ..)| id == p)).map_or(0, |n| n + 1);
+        panes = panes.child(pick(s, k, layer, key, "Browser list", &pane_names, now, 160.0, move |s: &mut State, n| {
+            set(s, |st| match n.checked_sub(1).map(|n| PANES[n].0.to_string()) {
+                Some(p) if i < st.panes.len() => st.panes[i] = p,
+                Some(p) => st.panes.push(p),
+                None if i < st.panes.len() => {
+                    st.panes.remove(i);
+                }
+                None => {}
+            });
+            s.browser = crate::rows::Browser::new(&s.settings.panes);
+            s.refresh();
+        }));
     }
     let sizes = [10usize, 25, 50, 100, 250, 500];
     let size_names: Vec<String> = sizes.iter().map(|n| format!("{n} songs")).collect();
@@ -222,6 +265,7 @@ fn library_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Some(watch_note)))
         .child(heading(k, "Song list"))
         .child(line(k, "cols", "Columns", cols, None))
+        .child(line(k, "panes-row", "Browser lists", panes, Some("Each list narrows the ones to its right.")))
         .child(heading(k, "Smart playlists"))
         .child(line(k, "most", "Top Most Played", most, None))
         .child(line(k, "added", "Recently Added", added, None))

@@ -50,6 +50,7 @@ fn cur(s: &State, key: &str) -> Option<f32> {
     match key {
         "crossfade" => Some(st.crossfade),
         "preamp" => Some(st.preamp),
+        "fallback" => Some(st.fallback),
         "text-size" => Some(st.text_size),
         _ => None,
     }

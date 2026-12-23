@@ -21,12 +21,17 @@ mod control;
 mod desktop;
 mod dialogs;
 mod dsp;
+mod filesdialog;
+mod filetools;
+mod gains;
 mod icons;
 mod info;
 mod keys;
 mod library;
 mod lists;
 mod lcd;
+mod lyrics;
+mod lyricspane;
 mod m3u;
 mod menus;
 mod mpris;
@@ -34,8 +39,11 @@ mod net;
 mod opus;
 mod party;
 mod partyview;
+mod pattern;
 mod prefs;
+mod query;
 mod queue;
+mod remote;
 mod rows;
 mod sample;
 mod scrobble;
@@ -44,12 +52,15 @@ mod sidebar;
 mod smart;
 mod smartedit;
 mod store;
+mod tags;
 mod watch;
 mod widgets;
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -60,7 +71,7 @@ use rune_kit::{Kit, TableState};
 
 use audio::{Engine, Event};
 use control::{Now, Sleep};
-use library::{Found, Library, Track, TrackId};
+use library::{Found, Library, TagEdit, Track, TrackId};
 use party::Place;
 use queue::Queue;
 use rows::{Browser, View};
@@ -78,6 +89,23 @@ pub enum Job {
     /// A Last.fm sign-in: the session key, or why not.
     LastFm(Result<String, String>),
     ScrobbleFailed(String),
+    /// Files were renamed: from and to, and what couldn't be and why.
+    Renamed(Vec<(PathBuf, PathBuf)>, Vec<String>),
+    /// Songs were copied to a folder: how many, where, and what couldn't be and why.
+    Copied(usize, PathBuf, Vec<String>),
+    /// Loudness was measured: the songs that couldn't be, and why.
+    Measured(Vec<String>),
+    /// A song's words, if it has any.
+    Lyrics(TrackId, Option<lyrics::Lyrics>),
+}
+
+/// Loudness being measured on a worker.
+pub struct Measuring {
+    pub done: Arc<AtomicUsize>,
+    pub total: usize,
+    stop: Arc<AtomicBool>,
+    /// How many were done when the status bar last said.
+    shown: usize,
 }
 
 pub struct State {
@@ -90,11 +118,12 @@ pub struct State {
     pub party_rows: Vec<(party::Entry, Place)>,
     pub table: TableState,
     pub table_party: TableState,
-    pub table_genre: TableState,
-    pub table_artist: TableState,
-    pub table_album: TableState,
+    /// The column browser's lists'.
+    pub table_panes: [TableState; rows::MOST_PANES],
     pub browser: Browser,
     pub search: TextEdit,
+    /// What's wrong with a search meant as a query (see [`query::Search`]).
+    pub search_hint: Option<String>,
     pub settings: Settings,
     pub now: Option<Now>,
     pub queue: Queue,
@@ -148,6 +177,14 @@ pub struct State {
     pub info: Option<info::Draft>,
     /// The smart playlist editor, while open.
     pub smart_edit: Option<smartedit::Draft>,
+    /// Rename Files and its like, while open.
+    pub files: Option<filesdialog::Draft>,
+    /// Files are being renamed; the folder watcher's news waits, or songs would seem to come
+    /// and go.
+    pub moving: bool,
+    pub measuring: Option<Measuring>,
+    pub lyrics: lyricspane::Pane,
+    pub remote: Option<remote::Remote>,
     /// A field for edits that arrive after the form they were for has closed.
     pub scratch: TextEdit,
     /// The last time the poll counted plays and checked the sleep timer.
@@ -179,10 +216,11 @@ impl State {
         let extra = rows::Extra { sizes: self.settings.smart, up_next: &self.up_next, missing: Some(&self.missing) };
         self.rows = rows::compute(&self.lib, self.view, &self.search.text, sort.as_ref().map(|(c, d)| (c.as_str(), *d)), &mut self.browser, browse, &extra);
         self.row_keys = rows::keys(&self.rows);
+        self.search_hint = query::Search::new(&self.search.text).hint;
         // The browser lists show their choice, All when a choice fell away.
         let pick = |c: &Option<String>| c.as_ref().map_or_else(|| "all".to_string(), |v| format!("v{v}"));
-        for (table, choice) in [(&mut self.table_genre, &self.browser.genre), (&mut self.table_artist, &self.browser.artist), (&mut self.table_album, &self.browser.album)] {
-            let id = pick(choice);
+        for (table, pane) in self.table_panes.iter_mut().zip(&self.browser.panes) {
+            let id = pick(&pane.choice);
             if table.cursor() != Some(id.as_str()) {
                 table.select(id);
             }
@@ -362,7 +400,7 @@ impl State {
 
     fn settle_watched(&mut self) -> bool {
         let Some(at) = self.watched.1 else { return false };
-        if at.elapsed() < Duration::from_secs(2) {
+        if self.moving || at.elapsed() < Duration::from_secs(2) {
             return false;
         }
         let watch::Changes { added, removed, moved } = std::mem::take(&mut self.watched.0);
@@ -548,8 +586,180 @@ impl State {
                 }
                 Err(e) => self.prefs.status = Some(format!("Couldn't sign in to Last.fm: {e}")),
             },
+            Job::Renamed(done, failed) => {
+                self.moving = false;
+                for (from, to) in &done {
+                    self.lib.relocate(from, to);
+                }
+                self.changed();
+                self.refresh();
+                // The song sent ahead to the player may have moved.
+                self.preload = None;
+                self.sync_preload();
+                self.notice = Some(format!("Renamed {} {}.", done.len(), if done.len() == 1 { "file" } else { "files" }));
+                self.tell_failures("Couldn't rename", &failed);
+            }
+            Job::Copied(n, dir, failed) => {
+                self.notice = Some(format!("Copied {n} {} to {}.", if n == 1 { "song" } else { "songs" }, dir.display()));
+                self.tell_failures("Couldn't copy", &failed);
+            }
+            Job::Measured(failed) => {
+                let n = self.measuring.take().map_or(0, |m| m.done.load(Ordering::Relaxed)).saturating_sub(failed.len());
+                self.notice = Some(format!("Measured {n} {}.", if n == 1 { "song" } else { "songs" }));
+                self.tell_failures("Couldn't measure", &failed);
+            }
+            Job::Lyrics(id, words) => lyricspane::arrived(self, id, words),
             Job::ScrobbleFailed(e) => self.prefs.status = Some(format!("Not every scrobble was sent ({e}).")),
         }
+    }
+
+    /// Shows what a job over many files couldn't do, in a window to read it in.
+    fn tell_failures(&mut self, what: &str, failed: &[String]) {
+        if failed.is_empty() {
+            return;
+        }
+        const MOST: usize = 50;
+        let mut message = format!("{what} {}:\n\n{}", if failed.len() == 1 { "one file".into() } else { format!("{} files", failed.len()) }, failed[..failed.len().min(MOST)].join("\n"));
+        if failed.len() > MOST {
+            message.push_str(&format!("\n…and {} more", failed.len() - MOST));
+        }
+        if self.dialog.is_none() {
+            self.dialog = Some(dialogs::Dialog::Notice(message));
+        } else {
+            self.notice = Some(message);
+        }
+    }
+
+    /// Changes songs' tags in the library now, and in their files on a worker.
+    pub fn write_edits(&mut self, edits: Vec<(TrackId, TagEdit)>) {
+        let mut files = Vec::new();
+        for (id, e) in edits {
+            if let Some(t) = self.lib.get_mut(id) {
+                e.apply(t);
+                files.push((t.path.clone(), e));
+            }
+        }
+        self.changed();
+        self.refresh();
+        let (Some(wake), jobs) = (self.waker.clone(), self.jobs.clone()) else { return };
+        let _ = rune::task::spawn("stereo-tags", move || {
+            let failed: Vec<String> = files.iter().filter_map(|(p, e)| library::write_tags(p, e).err().map(|why| format!("{}: {why}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))).collect();
+            let _ = jobs.send(Job::TagsWritten(failed));
+            wake();
+        });
+    }
+
+    /// Measures songs' loudness and writes it into their files, on a worker.
+    pub fn measure(&mut self, ids: &[TrackId]) {
+        let (Some(wake), None) = (self.waker.clone(), &self.measuring) else { return };
+        let mut albums: std::collections::BTreeMap<(String, String), Vec<PathBuf>> = Default::default();
+        let mut groups = Vec::new();
+        let mut seen = HashSet::new();
+        for t in ids.iter().filter(|id| seen.insert(**id)).filter_map(|&id| self.lib.get(id)).filter(|t| !self.missing.contains(&t.id)) {
+            if t.album.is_empty() {
+                groups.push((false, vec![t.path.clone()]));
+            } else {
+                albums.entry((t.album_artist_or_artist().to_string(), t.album.clone())).or_default().push(t.path.clone());
+            }
+        }
+        groups.extend(albums.into_values().map(|files| (true, files)));
+        let total = groups.iter().map(|(_, f)| f.len()).sum();
+        if total == 0 {
+            return;
+        }
+        let (done, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        self.measuring = Some(Measuring { done: done.clone(), total, stop: stop.clone(), shown: 0 });
+        let jobs = self.jobs.clone();
+        let started = rune::task::spawn("stereo-loudness", move || {
+            let _ = jobs.send(Job::Measured(gains::run(groups, &done, &stop)));
+            wake();
+        });
+        if started.is_err() {
+            self.measuring = None;
+        }
+    }
+
+    /// Stops measuring after the song under way; albums already done keep their tags.
+    pub fn stop_measuring(&mut self) {
+        if let Some(m) = &self.measuring {
+            m.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn toggle_lyrics(&mut self) {
+        self.settings.lyrics = !self.settings.lyrics;
+        self.lyrics = lyricspane::Pane::default();
+        self.settings_changed();
+    }
+
+    /// Does what a command from the terminal asks, and says what it prints.
+    fn remote_command(&mut self, c: remote::Cmd) -> Result<String, String> {
+        use remote::Cmd as C;
+        let found = |s: &State, q: &str| -> Result<Vec<TrackId>, String> {
+            let search = query::Search::new(q);
+            if let Some(hint) = search.hint {
+                return Err(hint);
+            }
+            let cx = tags::Ctx::new(&s.lib);
+            let mut ts: Vec<&Track> = s.lib.tracks.iter().filter(|t| search.matches(t, &cx)).collect();
+            ts.sort_by(|a, b| rows::default_order(a, b));
+            Ok(ts.into_iter().map(|t| t.id).collect())
+        };
+        match c {
+            C::PlayPause => self.media_command(mpris::MediaCmd::PlayPause),
+            C::Play => self.media_command(mpris::MediaCmd::Play),
+            C::Pause => self.media_command(mpris::MediaCmd::Pause),
+            C::Stop => self.media_command(mpris::MediaCmd::Stop),
+            C::Next => self.media_command(mpris::MediaCmd::Next),
+            C::Previous => self.media_command(mpris::MediaCmd::Prev),
+            C::Volume(v, by) => self.set_volume(if by { self.settings.volume + v } else { v }),
+            C::Seek(v, true) => self.media_command(mpris::MediaCmd::Seek(v)),
+            C::Seek(v, false) => self.media_command(mpris::MediaCmd::SetPosition(v)),
+            C::Shuffle(on) => {
+                if on != Some(self.settings.shuffle) {
+                    self.toggle_shuffle();
+                }
+            }
+            C::Repeat(r) => self.set_repeat(r),
+            C::Rate(n) => {
+                let id = self.now.ok_or("nothing is playing")?.track;
+                lists::rate(self, id, n);
+            }
+            C::Status => {
+                let state = match self.now {
+                    Some(n) if n.playing => "playing",
+                    Some(_) => "paused",
+                    None => "stopped",
+                };
+                let repeat = match self.settings.repeat {
+                    queue::Repeat::Off => "off",
+                    queue::Repeat::All => "all",
+                    queue::Repeat::One => "one",
+                };
+                let shuffle = if self.settings.shuffle { "on" } else { "off" };
+                let time = self.now.map(|n| format!(" {}/{}", lcd::clock(self.pos), lcd::clock(n.duration))).unwrap_or_default();
+                return Ok(format!("{state} volume {:.0} shuffle {shuffle} repeat {repeat}{time}\n", self.settings.volume * 100.0));
+            }
+            C::PrintPlaying(p) => {
+                let p = pattern::Pattern::new(&p)?;
+                let t = self.now.and_then(|n| self.lib.get(n.track)).ok_or("nothing is playing")?;
+                return Ok(p.show(t, &tags::Ctx::new(&self.lib)) + "\n");
+            }
+            C::Query(q) => {
+                self.search = TextEdit::new(q);
+                self.select_view(View::Music);
+                self.refresh();
+            }
+            C::PrintQuery(q) => {
+                return Ok(found(self, &q)?.into_iter().filter_map(|id| self.lib.get(id)).map(|t| format!("{}\n", t.path.display())).collect());
+            }
+            C::Enqueue(q) => {
+                let ids = found(self, &q)?;
+                self.add_up_next(&ids);
+                return Ok(format!("{} songs added to Up Next\n", ids.len()));
+            }
+        }
+        Ok(String::new())
     }
 
     pub fn remove_tracks(&mut self, ids: &HashSet<TrackId>) {
@@ -571,6 +781,7 @@ impl State {
 
     fn save_now(&mut self) {
         self.settings.resume = self.now.map(|n| settings::Resume { track: n.track, at: self.pos, party: n.party, counted: n.counted, scrobbled: n.scrobbled });
+        self.lib.up_next = self.up_next.clone();
         if let Some(s) = &self.saver {
             s.save_now(&self.lib);
         }
@@ -598,6 +809,7 @@ fn init() -> State {
         lib = sample::library();
     }
     let settings = if headless { Settings::default() } else { Settings::load() };
+    let up_next = lib.up_next.iter().copied().filter(|&id| lib.get(id).is_some()).collect();
     let (jobs, jobs_rx) = channel();
     let mut s = State {
         lib,
@@ -607,11 +819,10 @@ fn init() -> State {
         party_rows: Vec::new(),
         table: TableState::new().key("tracks").multi_select(true),
         table_party: TableState::new().key("party").multi_select(true),
-        table_genre: TableState::new().key("genres"),
-        table_artist: TableState::new().key("artists"),
-        table_album: TableState::new().key("albums"),
-        browser: Browser::default(),
+        table_panes: std::array::from_fn(|i| TableState::new().key(format!("pane-{i}"))),
+        browser: Browser::new(&settings.panes),
         search: TextEdit::new(""),
+        search_hint: None,
         settings,
         now: None,
         queue: Queue::default(),
@@ -635,7 +846,7 @@ fn init() -> State {
         scan: None,
         scanned: 0,
         waker: None,
-        up_next: Vec::new(),
+        up_next,
         preload: None,
         sleep: None,
         missing: HashSet::new(),
@@ -651,6 +862,11 @@ fn init() -> State {
         prefs: prefs::Fields::default(),
         info: None,
         smart_edit: None,
+        files: None,
+        moving: false,
+        measuring: None,
+        lyrics: lyricspane::Pane::default(),
+        remote: None,
         scratch: TextEdit::new(""),
         ticked: None,
         timed: None,
@@ -666,7 +882,7 @@ fn init() -> State {
         && s.lib.get(r.track).is_some()
     {
         // Back where it was, paused (and set playing in `setup`, if asked).
-        s.queue = Queue::start(s.rows.clone(), s.rows.iter().position(|&t| t == r.track).unwrap_or(0), s.settings.shuffle, &mut s.rng);
+        s.start_queue(s.rows.iter().position(|&t| t == r.track).unwrap_or(0));
         s.now = Some(Now::new(r.track, 0, false, r.party, s.lib.get(r.track).map_or(0.0, |t| t.duration)));
         s.pos = r.at;
     }
@@ -685,6 +901,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.apply_playback();
     s.scrobbler = scrobble::Scrobbler::start(&s.settings, s.jobs.clone(), waker.clone());
     s.mpris = mpris::Mpris::start(waker.clone());
+    s.remote = remote::Remote::start(waker.clone());
     s.restart_watch();
     if let Some(n) = s.now {
         // The resumed song, loaded where it left off.
@@ -730,6 +947,12 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let cmds = s.mpris.as_ref().map(|m| m.take()).unwrap_or_default();
     for c in cmds {
         s.media_command(c);
+        changed = true;
+    }
+    let asked = s.remote.as_ref().map(|r| r.take()).unwrap_or_default();
+    for r in asked {
+        let answer = s.remote_command(r.cmd);
+        let _ = r.answer.send(answer);
         changed = true;
     }
     while let Ok(j) = s.jobs_rx.try_recv() {
@@ -799,6 +1022,12 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.tick();
         changed |= s.now != before;
     }
+    changed |= lyricspane::follow(s, tx);
+    if let Some(m) = &mut s.measuring {
+        let done = m.done.load(Ordering::Relaxed);
+        changed |= done != std::mem::replace(&mut m.shown, done);
+        tx.wake_after(Duration::from_millis(500));
+    }
     if let Some(left) = s.sleep_left() {
         tx.wake_after(left.min(Duration::from_secs(30)));
     }
@@ -816,6 +1045,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         let wait = Duration::from_secs(1).saturating_sub(at.elapsed());
         if wait.is_zero() {
             s.dirty = None;
+            s.lib.up_next = s.up_next.clone();
             if let Some(saver) = &s.saver {
                 saver.save(&s.lib);
             }
@@ -856,9 +1086,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         _ => lists::view(s, k),
     };
     let main = menus::wrap(s, k, main, &mut layer);
-    let body = row().key("body").w_full().grow(1.0).min_h(0.0)
+    let mut body = row().key("body").w_full().grow(1.0).min_h(0.0)
         .child(sidebar::view(s, k, &mut layer))
         .child(col().key("main").grow(1.0).min_w(0.0).h_full().fill(k.c.bg_base).child(main));
+    if s.settings.lyrics {
+        body = body.child(lyricspane::view(s, k));
+    }
     dialogs::layer(s, k, &mut layer);
     let base = col().key("root").w_full().h_full().fill(k.c.page)
         .child(top)
@@ -871,6 +1104,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn main() {
     #[cfg(windows)]
     console::attach();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = remote::run(&args) {
+        std::process::exit(code);
+    }
     let spec = AppSpec {
         scenes: &[
             ("party", |s: &mut State| s.select_view(View::Party)),
@@ -884,6 +1121,25 @@ fn main() {
             ("settings", |s: &mut State| prefs::open(s, prefs::Tab::Playback)),
             ("settings-library", |s: &mut State| prefs::open(s, prefs::Tab::Library)),
             ("settings-online", |s: &mut State| prefs::open(s, prefs::Tab::Online)),
+            ("settings-general", |s: &mut State| prefs::open(s, prefs::Tab::General)),
+            ("rename", |s: &mut State| {
+                s.table.select(s.row_keys[3].clone());
+                s.settings.rename_pattern = "/music/<artist>/<album>/<tracknumber>. <title>".into();
+                filesdialog::open(s, filesdialog::Tool::Rename);
+            }),
+            ("bookmarks", dialogs::open_bookmarks),
+            ("query", |s: &mut State| {
+                s.search = TextEdit::new("&(genre = |(rock, pop), #(rating >= 3))");
+                s.refresh();
+            }),
+            ("query-mistake", |s: &mut State| {
+                s.search = TextEdit::new("#(rating >= ");
+                s.refresh();
+            }),
+            ("lyrics", |s: &mut State| {
+                s.settings.lyrics = true;
+                s.lyrics = lyricspane::Pane::sample(s.now.map(|n| n.track));
+            }),
             ("smart-editor", |s: &mut State| smartedit::open_new(s)),
             ("info", |s: &mut State| {
                 if let Some(&id) = s.rows.get(3) {

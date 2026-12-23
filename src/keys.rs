@@ -27,6 +27,10 @@ pub fn window_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if m.alt && matches!(s.view, View::Playlist(_) | View::UpNext) && matches!(ev.key, Key::Up | Key::Down) {
+        menus::move_rows(s, ev.key == Key::Down);
+        return true;
+    }
     if m.alt && s.view == View::Party && matches!(ev.key, Key::Up | Key::Down) {
         let sel = partyview::selected(s);
         if let [serial] = sel.into_iter().collect::<Vec<_>>()[..]
@@ -66,7 +70,7 @@ fn command(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let n = c as u8 - b'0';
             for id in s.selected_tracks() {
                 if let Some(t) = s.lib.get_mut(id) {
-                    t.rating = n;
+                    t.rate(n);
                 }
             }
             s.changed();
@@ -85,6 +89,8 @@ fn command(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.settings_changed();
             s.refresh();
         }
+        'y' => s.toggle_lyrics(),
+        'd' => crate::dialogs::open_bookmarks(s),
         'g' => {
             s.settings.artwork = !s.settings.artwork;
             s.settings_changed();

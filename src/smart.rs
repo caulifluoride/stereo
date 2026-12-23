@@ -6,7 +6,9 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::library::{Library, Track, TrackId, now};
+use crate::library::{Library, Track, TrackId};
+use crate::query::Search;
+use crate::tags::{Ctx, fold};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -24,6 +26,13 @@ pub enum Field {
     Time,
     LastPlayed,
     Added,
+    Composer,
+    Grouping,
+    Comment,
+    Bpm,
+    Bitrate,
+    /// A whole search, in the search field's language.
+    Search,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,12 +40,14 @@ pub enum Kind {
     Text,
     Number,
     Date,
+    Search,
 }
 
 impl Field {
-    pub const ALL: [Field; 12] = [
+    pub const ALL: [Field; 18] = [
         Field::Name, Field::Artist, Field::AlbumArtist, Field::Album, Field::Genre, Field::Year,
         Field::Rating, Field::Plays, Field::Skips, Field::Time, Field::LastPlayed, Field::Added,
+        Field::Composer, Field::Grouping, Field::Comment, Field::Bpm, Field::Bitrate, Field::Search,
     ];
 
     pub fn name(self) -> &'static str {
@@ -53,14 +64,21 @@ impl Field {
             Field::Time => "Time",
             Field::LastPlayed => "Last Played",
             Field::Added => "Date Added",
+            Field::Composer => "Composer",
+            Field::Grouping => "Grouping",
+            Field::Comment => "Comment",
+            Field::Bpm => "BPM",
+            Field::Bitrate => "Bit Rate",
+            Field::Search => "Search",
         }
     }
 
     pub fn kind(self) -> Kind {
         match self {
-            Field::Name | Field::Artist | Field::AlbumArtist | Field::Album | Field::Genre => Kind::Text,
-            Field::Year | Field::Rating | Field::Plays | Field::Skips | Field::Time => Kind::Number,
+            Field::Name | Field::Artist | Field::AlbumArtist | Field::Album | Field::Genre | Field::Composer | Field::Grouping | Field::Comment => Kind::Text,
+            Field::Year | Field::Rating | Field::Plays | Field::Skips | Field::Time | Field::Bpm | Field::Bitrate => Kind::Number,
             Field::LastPlayed | Field::Added => Kind::Date,
+            Field::Search => Kind::Search,
         }
     }
 }
@@ -80,6 +98,8 @@ pub enum Op {
     InLast,
     /// Not within the last so many days (or never).
     NotInLast,
+    Matches,
+    NotMatches,
 }
 
 impl Op {
@@ -95,6 +115,8 @@ impl Op {
             Op::Less => "is less than",
             Op::InLast => "is in the last",
             Op::NotInLast => "is not in the last",
+            Op::Matches => "matches",
+            Op::NotMatches => "does not match",
         }
     }
 
@@ -104,6 +126,7 @@ impl Op {
             Kind::Text => &[Op::Contains, Op::NotContains, Op::Is, Op::IsNot, Op::StartsWith, Op::EndsWith],
             Kind::Number => &[Op::Is, Op::IsNot, Op::Greater, Op::Less],
             Kind::Date => &[Op::InLast, Op::NotInLast],
+            Kind::Search => &[Op::Matches, Op::NotMatches],
         }
     }
 }
@@ -120,8 +143,9 @@ impl Rule {
         Rule { field, op: Op::for_kind(field.kind())[0], value: String::new() }
     }
 
-    fn matches(&self, t: &Track, today: u64) -> bool {
-        let fold = |s: &str| s.to_lowercase();
+    /// `search` is the rule's value read as a search, for one that is.
+    fn matches(&self, t: &Track, cx: &Ctx, search: Option<&Search>) -> bool {
+        let today = cx.now;
         match self.field.kind() {
             Kind::Text => {
                 let have = fold(match self.field {
@@ -129,6 +153,9 @@ impl Rule {
                     Field::Artist => &t.artist,
                     Field::AlbumArtist => t.album_artist_or_artist(),
                     Field::Album => &t.album,
+                    Field::Composer => &t.composer,
+                    Field::Grouping => &t.grouping,
+                    Field::Comment => &t.comment,
                     _ => &t.genre,
                 });
                 let want = fold(self.value.trim());
@@ -149,6 +176,8 @@ impl Rule {
                     Field::Rating => f64::from(t.rating),
                     Field::Plays => f64::from(t.plays),
                     Field::Skips => f64::from(t.skips),
+                    Field::Bpm => t.bpm.map_or(0.0, f64::from),
+                    Field::Bitrate => t.bitrate.map_or(0.0, f64::from),
                     _ => f64::from(t.duration).floor(),
                 };
                 match self.op {
@@ -168,6 +197,7 @@ impl Rule {
                 let within = when.is_some_and(|w| today.saturating_sub(w) <= days.saturating_mul(86_400));
                 if self.op == Op::InLast { within } else { !within }
             }
+            Kind::Search => search.is_some_and(|q| q.matches(t, cx)) == (self.op == Op::Matches),
         }
     }
 }
@@ -289,12 +319,19 @@ impl Default for SmartList {
 impl SmartList {
     /// The library's songs that match, limited and in the limit's order (else the library's).
     pub fn pick(&self, lib: &Library) -> Vec<TrackId> {
-        let today = now();
+        self.pick_in(&Ctx::new(lib))
+    }
+
+    /// [`SmartList::pick`], as part of a search already under way.
+    pub fn pick_in(&self, cx: &Ctx) -> Vec<TrackId> {
+        let lib = cx.lib;
+        let searches: Vec<Option<Search>> = self.rules.iter().map(|r| (r.field.kind() == Kind::Search).then(|| Search::new(&r.value))).collect();
         let ok = |t: &Track| {
             if self.rules.is_empty() {
                 return true;
             }
-            if self.any { self.rules.iter().any(|r| r.matches(t, today)) } else { self.rules.iter().all(|r| r.matches(t, today)) }
+            let mut rules = self.rules.iter().zip(&searches);
+            if self.any { rules.any(|(r, q)| r.matches(t, cx, q.as_ref())) } else { rules.all(|(r, q)| r.matches(t, cx, q.as_ref())) }
         };
         let mut ts: Vec<&Track> = lib.tracks.iter().filter(|t| ok(t)).collect();
         let Some(limit) = self.limit else {
@@ -327,6 +364,7 @@ impl SmartList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::now;
 
     fn lib() -> Library {
         let mut lib = Library::default();

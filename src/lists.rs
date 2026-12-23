@@ -51,7 +51,7 @@ pub fn stars(k: &Kit, rating: u8, set: impl Fn(&mut State, u8) + Clone + 'static
 
 pub fn rate(s: &mut State, id: TrackId, n: u8) {
     if let Some(t) = s.lib.get_mut(id) {
-        t.rating = n;
+        t.rate(n);
         s.changed();
         s.refresh();
     }
@@ -110,6 +110,12 @@ fn column(id: &str) -> TableColumn {
         "plays" => TableColumn::new("plays", "Plays").width(54.0).align(Align::End).sortable(),
         "skips" => TableColumn::new("skips", "Skips").width(54.0).align(Align::End).sortable(),
         "last" => TableColumn::new("last", "Last Played").width(96.0).align(Align::End).sortable(),
+        "composer" => TableColumn::new("composer", "Composer").flex(1.2).min(90.0).sortable(),
+        "grouping" => TableColumn::new("grouping", "Grouping").flex(0.8).min(70.0).sortable(),
+        "comment" => TableColumn::new("comment", "Comment").flex(1.2).min(90.0).sortable(),
+        "bpm" => TableColumn::new("bpm", "BPM").width(54.0).align(Align::End).sortable(),
+        "bitrate" => TableColumn::new("bitrate", "Bit Rate").width(74.0).align(Align::End).sortable(),
+        "format" => TableColumn::new("format", "Kind").width(58.0).sortable(),
         _ => TableColumn::new("added", "Date Added").width(96.0).align(Align::End).sortable(),
     }
 }
@@ -151,6 +157,12 @@ fn tracks_table(s: &State, k: &Kit) -> El {
             "skips" => cell_text(&style, if t.skips == 0 { String::new() } else { t.skips.to_string() }, muted, Align::End, menu),
             "last" => cell_text(&style, t.last_played.map(date).unwrap_or_default(), muted, Align::End, menu),
             "added" => cell_text(&style, if t.added == 0 { String::new() } else { date(t.added) }, muted, Align::End, menu),
+            "composer" => cell_text(&style, &t.composer, base, Align::Start, menu),
+            "grouping" => cell_text(&style, &t.grouping, muted, Align::Start, menu),
+            "comment" => cell_text(&style, &t.comment, muted, Align::Start, menu),
+            "bpm" => cell_text(&style, t.bpm.map(|b| format!("{b:.0}")).unwrap_or_default(), muted, Align::End, menu),
+            "bitrate" => cell_text(&style, t.bitrate.map(|b| format!("{b} kbps")).unwrap_or_default(), muted, Align::End, menu),
+            "format" => cell_text(&style, t.kind(), muted, Align::Start, menu),
             "rating" => Cell::el(stars(&kit, t.rating, move |s: &mut State, n| rate(s, id, n))),
             _ => Cell::text(""),
         }
@@ -168,39 +180,33 @@ fn tracks_table(s: &State, k: &Kit) -> El {
     .min_h(0.0)
 }
 
-/// One of the browser's three lists: "All (n Genres)" over its names.
-fn browse_column(s: &State, k: &Kit, which: Which) -> El {
+/// The browser's list `N`: "All (n Genres)" over its names. The table finds its state by plain
+/// functions, so each list is its own instance of this.
+fn browse_column<const N: usize>(s: &State, k: &Kit) -> El {
     let style = TableStyle::from_kit(k);
-    let table = match which {
-        Which::Genre => Table::new(|s: &State| &s.table_genre, |s: &mut State| &mut s.table_genre, |s: &State| s.browser.genres.len() + 1, |s: &State, i| browse_id(&s.browser.genres, i)),
-        Which::Artist => Table::new(|s: &State| &s.table_artist, |s: &mut State| &mut s.table_artist, |s: &State| s.browser.artists.len() + 1, |s: &State, i| browse_id(&s.browser.artists, i)),
-        Which::Album => Table::new(|s: &State| &s.table_album, |s: &mut State| &mut s.table_album, |s: &State| s.browser.albums.len() + 1, |s: &State, i| browse_id(&s.browser.albums, i)),
-    };
-    let (title, plural) = match which {
-        Which::Genre => ("Genre", "Genres"),
-        Which::Artist => ("Artist", "Artists"),
-        Which::Album => ("Album", "Albums"),
-    };
-    table.name(title)
+    let of = s.browser.panes.get(N).map_or("", |p| p.of.as_str());
+    let (_, title, plural) = *crate::rows::PANES.iter().find(|(id, ..)| *id == of).unwrap_or(&crate::rows::PANES[0]);
+    fn values<const N: usize>(s: &State) -> &[String] {
+        s.browser.panes.get(N).map_or(&[], |p| p.values.as_slice())
+    }
+    Table::new(|s: &State| &s.table_panes[N], |s: &mut State| &mut s.table_panes[N], |s: &State| values::<N>(s).len() + 1, |s: &State, i| browse_id(values::<N>(s), i))
+        .name(title)
         .column(TableColumn::new("v", title).flex(1.0).resizable(false))
         .cell(move |s: &State, i, _| {
-            let list = which.list(s);
+            let list = values::<N>(s);
             if i == 0 {
                 let n = list.len();
-                Cell::text(format!("All ({n} {})", if n == 1 { &plural[..plural.len() - 1] } else { plural })).color(style.text)
+                Cell::text(format!("All ({n} {})", if n == 1 { title } else { plural })).color(style.text)
             } else {
                 Cell::text(list[i - 1].clone())
             }
         })
         .on_select(move |s: &mut State, id, _| {
             let pick = id.strip_prefix('v').map(str::to_string);
-            let slot = match which {
-                Which::Genre => &mut s.browser.genre,
-                Which::Artist => &mut s.browser.artist,
-                Which::Album => &mut s.browser.album,
-            };
-            if *slot != pick {
-                *slot = pick;
+            if let Some(p) = s.browser.panes.get_mut(N)
+                && p.choice != pick
+            {
+                p.choice = pick;
                 s.table.clear_selection();
                 s.refresh();
             }
@@ -213,23 +219,6 @@ fn browse_column(s: &State, k: &Kit, which: Which) -> El {
 
 fn browse_id(list: &[String], i: usize) -> Cow<'_, str> {
     if i == 0 { Cow::Borrowed("all") } else { Cow::Owned(format!("v{}", list[i - 1])) }
-}
-
-#[derive(Clone, Copy)]
-enum Which {
-    Genre,
-    Artist,
-    Album,
-}
-
-impl Which {
-    fn list(self, s: &State) -> &[String] {
-        match self {
-            Which::Genre => &s.browser.genres,
-            Which::Artist => &s.browser.artists,
-            Which::Album => &s.browser.albums,
-        }
-    }
 }
 
 fn empty(k: &Kit, s: &State) -> El {
@@ -245,6 +234,7 @@ fn empty(k: &Kit, s: &State) -> El {
         View::UpNext if s.search.text.is_empty() => ("Nothing up next".into(), "Right-click songs and choose Play Next or Add to Up Next.".into()),
         View::Missing if s.search.text.is_empty() => ("No missing files".into(), "Every song's file is where it was.".into()),
         View::Duplicates if s.search.text.is_empty() => ("No duplicates".into(), "No two songs share a name and an artist.".into()),
+        _ if s.search_hint.is_some() => ("No matches".into(), format!("That doesn't read as a query yet: {}.", s.search_hint.as_deref().unwrap_or_default())),
         _ => ("No matches".into(), format!("Nothing in {} matches “{}”.", s.view.title(&s.lib, &s.settings.smart), s.search.text.trim())),
     };
     col().key("empty").w_full().grow(1.0).center().gap(6.0).px(40.0)
@@ -255,14 +245,14 @@ fn empty(k: &Kit, s: &State) -> El {
 
 pub fn view(s: &State, k: &Kit) -> El {
     let mut out = col().key("list-pane").w_full().h_full();
-    if s.view == View::Music && s.settings.browser && !s.lib.tracks.is_empty() {
-        out = out.child(
-            row().key("browser").w_full().h(170.0).gap(1.0).fill(k.c.border_weak)
-                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-                .child(col().key("b-genre").grow(1.0).min_w(0.0).h_full().fill(k.c.bg_base).child(browse_column(s, k, Which::Genre)))
-                .child(col().key("b-artist").grow(1.0).min_w(0.0).h_full().fill(k.c.bg_base).child(browse_column(s, k, Which::Artist)))
-                .child(col().key("b-album").grow(1.0).min_w(0.0).h_full().fill(k.c.bg_base).child(browse_column(s, k, Which::Album))),
-        );
+    if s.view == View::Music && s.settings.browser && !s.browser.panes.is_empty() && !s.lib.tracks.is_empty() {
+        let lists: [fn(&State, &Kit) -> El; crate::rows::MOST_PANES] = [browse_column::<0>, browse_column::<1>, browse_column::<2>, browse_column::<3>];
+        let mut browser = row().key("browser").w_full().h(170.0).gap(1.0).fill(k.c.border_weak)
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak);
+        for (i, list) in lists.iter().enumerate().take(s.browser.panes.len()) {
+            browser = browser.child(col().key(format!("b-{i}")).grow(1.0).min_w(0.0).h_full().fill(k.c.bg_base).child(list(s, k)));
+        }
+        out = out.child(browser);
     }
     if s.rows.is_empty() {
         return out.child(empty(k, s));
@@ -317,6 +307,13 @@ pub fn status_bar(s: &State, k: &Kit) -> El {
     if s.scan.is_some() {
         middle = format!("Importing… {} songs found", s.scanned);
     }
+    if let Some(m) = &s.measuring {
+        middle = format!("Measuring loudness: {} of {} songs", m.done.load(std::sync::atomic::Ordering::Relaxed), m.total);
+    }
+    // A search that was meant as a query but doesn't read as one is being taken as words.
+    if let Some(hint) = &s.search_hint {
+        middle = format!("Not a query yet ({hint}), so searched for as words");
+    }
     let repeat_icon = if s.settings.repeat == crate::queue::Repeat::One { &icons::REPEAT_ONE } else { &icons::REPEAT };
     let repeat_tip = match s.settings.repeat {
         crate::queue::Repeat::Off => "Repeat: off",
@@ -332,7 +329,8 @@ pub fn status_bar(s: &State, k: &Kit) -> El {
         .child(lcd::toggle(k, "artwork", &icons::ARTWORK, s.settings.artwork, "Show artwork", |s: &mut State| {
             s.settings.artwork = !s.settings.artwork;
             s.settings_changed();
-        }));
+        }))
+        .child(lcd::toggle(k, "lyrics-toggle", &icons::LYRICS, s.settings.lyrics, "Show lyrics (Ctrl+Y)", |s: &mut State| s.toggle_lyrics()));
     let sleep_tip = if s.sleep.is_some() { "Sleep timer: on" } else { "Sleep timer" };
     let right = row().key("status-right").w(220.0).justify_end().center_y().gap(2.0)
         .child(lcd::toggle(k, "sleep", &icons::MOON, s.sleep.is_some(), sleep_tip, |s: &mut State| s.dialog = Some(crate::dialogs::Dialog::Sleep)))

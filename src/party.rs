@@ -91,16 +91,16 @@ impl Default for Party {
 
 /// How the picks lean.
 #[derive(Clone, Copy, Debug, Default)]
-struct Lean {
-    rated: bool,
-    unplayed: bool,
+pub struct Lean {
+    pub rated: bool,
+    pub unplayed: bool,
 }
 
 /// How much more often a song plays. Preferring higher-rated songs, unrated ones count as
 /// about three stars, so rating a song one star plays it less than leaving it alone;
 /// preferring songs played less, one never played comes up about four times as often as one
 /// played fifteen times.
-fn weight(c: &Candidate, lean: Lean) -> f64 {
+pub fn weight(c: &Candidate, lean: Lean) -> f64 {
     let mut w = 1.0;
     if lean.rated {
         w *= [4.0, 1.0, 2.0, 4.0, 7.0, 11.0][usize::from(c.rating.min(5))];

@@ -2,6 +2,7 @@
 //! browser (genre, artist, album) and the search field, in the order of the column clicked.
 //! It's worked out when something it depends on changes, not on every frame.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -9,7 +10,9 @@ use rune_kit::SortDir;
 use serde::{Deserialize, Serialize};
 
 use crate::library::{Library, Track, TrackId, now};
+use crate::query::Search;
 use crate::settings::SmartSizes;
+use crate::tags::{Ctx, fold};
 
 /// Days without a play after which a well-rated song counts as forgotten.
 const FORGOTTEN_DAYS: u64 = 90;
@@ -139,19 +142,66 @@ pub struct Extra<'a> {
     pub missing: Option<&'a HashSet<TrackId>>,
 }
 
-/// The column browser's three lists and what's picked in each (`None`: All).
-#[derive(Default, Debug, PartialEq)]
-pub struct Browser {
-    pub genres: Vec<String>,
-    pub artists: Vec<String>,
-    pub albums: Vec<String>,
-    pub genre: Option<String>,
-    pub artist: Option<String>,
-    pub album: Option<String>,
+/// What a list in the column browser can be of: id, title, plural.
+pub const PANES: &[(&str, &str, &str)] = &[
+    ("genre", "Genre", "Genres"),
+    ("artist", "Artist", "Artists"),
+    ("album", "Album", "Albums"),
+    ("year", "Year", "Years"),
+    ("composer", "Composer", "Composers"),
+    ("performer", "Performer", "Performers"),
+    ("conductor", "Conductor", "Conductors"),
+    ("grouping", "Grouping", "Groupings"),
+    ("folder", "Folder", "Folders"),
+    ("format", "Kind", "Kinds"),
+];
+
+/// The most lists the browser shows.
+pub const MOST_PANES: usize = 4;
+
+/// One of the column browser's lists, and what's picked in it (`None`: All).
+#[derive(Default, Debug, PartialEq, Clone)]
+pub struct Pane {
+    /// One of [`PANES`].
+    pub of: String,
+    pub values: Vec<String>,
+    pub choice: Option<String>,
 }
 
-fn fold(s: &str) -> String {
-    s.to_lowercase()
+#[derive(Default, Debug, PartialEq)]
+pub struct Browser {
+    pub panes: Vec<Pane>,
+}
+
+impl Browser {
+    pub fn new(of: &[String]) -> Browser {
+        let known = of.iter().filter(|p| PANES.iter().any(|(id, ..)| id == p));
+        Browser { panes: known.take(MOST_PANES).map(|p| Pane { of: p.clone(), ..Pane::default() }).collect() }
+    }
+
+    /// Picks All in every list.
+    pub fn clear(&mut self) {
+        for p in &mut self.panes {
+            p.choice = None;
+        }
+    }
+}
+
+/// What song `t` is under in a browser list.
+fn pane_value<'t>(of: &str, t: &'t Track) -> Cow<'t, str> {
+    match of {
+        "genre" => Cow::Borrowed(&t.genre),
+        "artist" => Cow::Borrowed(t.album_artist_or_artist()),
+        "album" => Cow::Borrowed(&t.album),
+        "year" => t.year.map(|y| y.to_string()).unwrap_or_default().into(),
+        "composer" => Cow::Borrowed(&t.composer),
+        "performer" => Cow::Borrowed(&t.performer),
+        "conductor" => Cow::Borrowed(&t.conductor),
+        "grouping" => Cow::Borrowed(&t.grouping),
+        "folder" => t.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()).unwrap_or_default(),
+        "format" => t.kind().into(),
+        _ => Cow::Borrowed(""),
+    }
 }
 
 /// The library's own order: by artist, then album, disc and track number.
@@ -177,13 +227,15 @@ fn by_column(col: &str, a: &Track, b: &Track) -> Ordering {
         "plays" => a.plays.cmp(&b.plays),
         "last" => a.last_played.cmp(&b.last_played),
         "added" => a.added.cmp(&b.added),
+        "composer" => text(&a.composer, &b.composer),
+        "grouping" => text(&a.grouping, &b.grouping),
+        "comment" => text(&a.comment, &b.comment),
+        "bpm" => a.bpm.unwrap_or(0.0).total_cmp(&b.bpm.unwrap_or(0.0)),
+        "bitrate" => a.bitrate.cmp(&b.bitrate),
+        "format" => a.kind().cmp(&b.kind()),
         _ => Ordering::Equal,
     };
     o.then_with(|| default_order(a, b))
-}
-
-pub fn matches(t: &Track, words: &[String]) -> bool {
-    words.iter().all(|w| [&t.title, &t.artist, &t.album, &t.album_artist, &t.genre].iter().any(|f| fold(f).contains(w.as_str())))
 }
 
 /// Songs with the same name by the same artist, grouped together, the groups in name order.
@@ -240,36 +292,27 @@ pub fn remove_keys(list: &mut Vec<TrackId>, gone: &HashSet<String>) {
 /// Works out the browser's lists and the rows. `browse` is whether the browser narrows the
 /// rows (it shows in Music only).
 pub fn compute(lib: &Library, view: View, search: &str, sort: Option<(&str, SortDir)>, browser: &mut Browser, browse: bool, extra: &Extra) -> Vec<TrackId> {
-    let words: Vec<String> = search.split_whitespace().map(fold).collect();
-    let mut ids: Vec<TrackId> = source(lib, view, extra).into_iter().filter(|&id| lib.get(id).is_some_and(|t| matches(t, &words))).collect();
+    let search = Search::new(search);
+    let cx = Ctx::new(lib);
+    let mut ids: Vec<TrackId> = source(lib, view, extra).into_iter().filter(|&id| lib.get(id).is_some_and(|t| search.matches(t, &cx))).collect();
     if browse {
-        let distinct = |ids: &[TrackId], f: fn(&Track) -> &str| -> Vec<String> {
+        for pane in &mut browser.panes {
             let mut seen = BTreeSet::new();
-            let mut out = Vec::new();
+            let mut values = Vec::new();
             for t in ids.iter().filter_map(|&id| lib.get(id)) {
-                let v = f(t);
-                if !v.is_empty() && seen.insert(fold(v)) {
-                    out.push(v.to_string());
+                let v = pane_value(&pane.of, t);
+                if !v.is_empty() && seen.insert(fold(&v)) {
+                    values.push(v.into_owned());
                 }
             }
-            out.sort_by(|a, b| rune_kit::natural_cmp(&fold(a), &fold(b)));
-            out
-        };
-        let pick = |ids: &mut Vec<TrackId>, chosen: &Option<String>, f: fn(&Track) -> &str| {
-            if let Some(c) = chosen {
+            values.sort_by(|a, b| rune_kit::natural_cmp(&fold(a), &fold(b)));
+            pane.values = values;
+            keep_choice(&mut pane.choice, &pane.values);
+            if let Some(c) = &pane.choice {
                 let c = fold(c);
-                ids.retain(|&id| lib.get(id).is_some_and(|t| fold(f(t)) == c));
+                ids.retain(|&id| lib.get(id).is_some_and(|t| fold(&pane_value(&pane.of, t)) == c));
             }
-        };
-        browser.genres = distinct(&ids, |t| &t.genre);
-        keep_choice(&mut browser.genre, &browser.genres);
-        pick(&mut ids, &browser.genre, |t| &t.genre);
-        browser.artists = distinct(&ids, |t| t.album_artist_or_artist());
-        keep_choice(&mut browser.artist, &browser.artists);
-        pick(&mut ids, &browser.artist, |t| t.album_artist_or_artist());
-        browser.albums = distinct(&ids, |t| &t.album);
-        keep_choice(&mut browser.album, &browser.albums);
-        pick(&mut ids, &browser.album, |t| &t.album);
+        }
     }
     let get = |id: &TrackId| lib.get(*id).expect("filtered to tracks in the library");
     match sort {
@@ -333,18 +376,19 @@ mod tests {
     #[test]
     fn the_browser_narrows_genre_then_artist_then_album() {
         let lib = lib();
-        let mut b = Browser { genre: Some("pop".into()), ..Browser::default() };
+        let mut b = Browser::new(&["genre", "artist", "album"].map(String::from));
+        b.panes[0].choice = Some("pop".into());
         let ids = compute(&lib, View::Music, "", None, &mut b, true, &Extra::default());
-        assert_eq!(b.genres, ["Pop", "Rock"]);
-        assert_eq!(b.artists, ["Abba"]);
-        assert_eq!(b.albums, ["First", "Gold"]);
+        assert_eq!(b.panes[0].values, ["Pop", "Rock"]);
+        assert_eq!(b.panes[1].values, ["Abba"]);
+        assert_eq!(b.panes[2].values, ["First", "Gold"]);
         assert_eq!(ids.len(), 2);
-        b.album = Some("Gold".into());
+        b.panes[2].choice = Some("Gold".into());
         let ids = compute(&lib, View::Music, "", None, &mut b, true, &Extra::default());
         assert_eq!(titles(&lib, &ids), ["Other"]);
         // A choice the search hides goes back to All.
         let ids = compute(&lib, View::Music, "zed", None, &mut b, true, &Extra::default());
-        assert_eq!(b.genre, None);
+        assert_eq!(b.panes[0].choice, None);
         assert_eq!(ids.len(), 2);
     }
 

@@ -28,9 +28,20 @@ pub struct Track {
     pub album: String,
     pub album_artist: String,
     pub genre: String,
+    pub composer: String,
+    pub performer: String,
+    pub conductor: String,
+    pub grouping: String,
+    pub comment: String,
     pub year: Option<u32>,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
+    pub bpm: Option<f32>,
+    /// Kilobits a second.
+    pub bitrate: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
     /// Seconds.
     pub duration: f32,
     /// Bytes on disk.
@@ -43,13 +54,48 @@ pub struct Track {
     pub skips: u32,
     /// Unix seconds.
     pub last_played: Option<u64>,
+    pub last_started: Option<u64>,
     pub added: u64,
+    /// Places in the song to come back to, in order.
+    pub bookmarks: Vec<Bookmark>,
+    /// The rating between the stars, 0 to 1, that automatic rating moves; none once it's rated
+    /// by hand.
+    pub score: Option<f32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Bookmark {
+    /// Seconds in.
+    pub at: f32,
+    pub name: String,
 }
 
 impl Track {
     /// The artist an album files under: its album artist, else the track's own.
     pub fn album_artist_or_artist(&self) -> &str {
         if self.album_artist.is_empty() { &self.artist } else { &self.album_artist }
+    }
+
+    /// The kind of file it is: "FLAC".
+    pub fn kind(&self) -> String {
+        self.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()
+    }
+
+    /// Rates the song by hand, 0 to 5 stars.
+    pub fn rate(&mut self, stars: u8) {
+        self.rating = stars.min(5);
+        self.score = None;
+    }
+
+    /// Moves the rating a little up for a play or down for a skip: half the way that's left
+    /// to the nearer end, so it takes a run of either to reach one or five stars. An unrated
+    /// song starts from the middle.
+    pub fn nudge_rating(&mut self, up: bool) {
+        let r = self.score.unwrap_or(if self.rating == 0 { 0.5 } else { f32::from(self.rating) / 5.0 }).clamp(0.02, 0.98);
+        let by = r.min(1.0 - r) / 2.0;
+        let r = if up { r + by } else { r - by };
+        self.score = Some(r);
+        self.rating = (r * 5.0).round().clamp(1.0, 5.0) as u8;
     }
 
     /// Fills an empty name, album or artist from the file's name and its folders'.
@@ -72,6 +118,16 @@ impl Track {
         self.album = fresh.album.clone();
         self.album_artist = fresh.album_artist.clone();
         self.genre = fresh.genre.clone();
+        self.composer = fresh.composer.clone();
+        self.performer = fresh.performer.clone();
+        self.conductor = fresh.conductor.clone();
+        self.grouping = fresh.grouping.clone();
+        self.comment = fresh.comment.clone();
+        self.bpm = fresh.bpm;
+        self.bitrate = fresh.bitrate;
+        self.sample_rate = fresh.sample_rate;
+        self.bit_depth = fresh.bit_depth;
+        self.channels = fresh.channels;
         self.year = fresh.year;
         self.track_no = fresh.track_no;
         self.disc_no = fresh.disc_no;
@@ -98,8 +154,12 @@ pub struct Library {
     /// Folders scanned before, rescanned on launch for new files.
     pub folders: Vec<PathBuf>,
     pub party: Party,
+    /// Songs to play before the rest of the list, kept for next time.
+    pub up_next: Vec<TrackId>,
     /// Files the user took out of the library that are still on disk, so rescans leave them out.
     pub removed: HashSet<PathBuf>,
+    /// Which tags the songs were read for ([`TAGS_READ`]); fewer means reading them again.
+    tags_read: u32,
     next_id: u64,
     #[serde(skip)]
     index: HashMap<TrackId, usize>,
@@ -110,6 +170,9 @@ pub struct Library {
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
+
+/// Goes up when [`read_track`] reads more out of files than it did.
+const TAGS_READ: u32 = 1;
 
 impl Library {
     /// Rebuilds the lookups after loading or removing tracks.
@@ -243,6 +306,8 @@ impl Library {
 pub fn read_track(path: &Path) -> Option<Track> {
     let tagged = lofty::read_from_path(path).ok()?;
     let mut t = Track { path: path.to_path_buf(), duration: tagged.properties().duration().as_secs_f32(), ..Track::default() };
+    let p = tagged.properties();
+    (t.bitrate, t.sample_rate, t.bit_depth, t.channels) = (p.audio_bitrate().or(p.overall_bitrate()), p.sample_rate(), p.bit_depth(), p.channels());
     t.size = std::fs::metadata(path).map_or(0, |m| m.len());
     t.modified = modified(path);
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
@@ -252,6 +317,13 @@ pub fn read_track(path: &Path) -> Option<Track> {
         t.album = s(tag.album());
         t.genre = s(tag.genre());
         t.album_artist = tag.get_string(ItemKey::AlbumArtist).map(|a| a.trim().to_string()).unwrap_or_default();
+        let get = |k: ItemKey| tag.get_string(k).map(|a| a.trim().to_string()).unwrap_or_default();
+        t.composer = get(ItemKey::Composer);
+        t.performer = get(ItemKey::Performer);
+        t.conductor = get(ItemKey::Conductor);
+        t.grouping = get(ItemKey::ContentGroup);
+        t.comment = get(ItemKey::Comment);
+        t.bpm = [ItemKey::Bpm, ItemKey::IntegerBpm].into_iter().find_map(|k| get(k).parse().ok()).filter(|b| *b > 0.0);
         t.year = tag.date().map(|d| u32::from(d.year)).filter(|&y| y > 0);
         t.track_no = tag.track();
         t.disc_no = tag.disk();
@@ -288,9 +360,15 @@ pub struct TagEdit {
     pub album: Option<String>,
     pub album_artist: Option<String>,
     pub genre: Option<String>,
+    pub composer: Option<String>,
+    pub performer: Option<String>,
+    pub conductor: Option<String>,
+    pub grouping: Option<String>,
+    pub comment: Option<String>,
     pub year: Option<u32>,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
+    pub bpm: Option<f32>,
     /// New front cover image bytes, or `Some(None)` to take the artwork out.
     pub cover: Option<Option<Vec<u8>>>,
 }
@@ -298,6 +376,27 @@ pub struct TagEdit {
 impl TagEdit {
     pub fn is_empty(&self) -> bool {
         *self == TagEdit::default()
+    }
+
+    /// These changes and `more`'s, which win where both have one.
+    pub fn and(self, more: TagEdit) -> TagEdit {
+        TagEdit {
+            title: more.title.or(self.title),
+            artist: more.artist.or(self.artist),
+            album: more.album.or(self.album),
+            album_artist: more.album_artist.or(self.album_artist),
+            genre: more.genre.or(self.genre),
+            composer: more.composer.or(self.composer),
+            performer: more.performer.or(self.performer),
+            conductor: more.conductor.or(self.conductor),
+            grouping: more.grouping.or(self.grouping),
+            comment: more.comment.or(self.comment),
+            year: more.year.or(self.year),
+            track_no: more.track_no.or(self.track_no),
+            disc_no: more.disc_no.or(self.disc_no),
+            bpm: more.bpm.or(self.bpm),
+            cover: more.cover.or(self.cover),
+        }
     }
 
     /// The same changes in the library's copy of a song.
@@ -312,6 +411,14 @@ impl TagEdit {
         set(&mut t.album, &self.album);
         set(&mut t.album_artist, &self.album_artist);
         set(&mut t.genre, &self.genre);
+        set(&mut t.composer, &self.composer);
+        set(&mut t.performer, &self.performer);
+        set(&mut t.conductor, &self.conductor);
+        set(&mut t.grouping, &self.grouping);
+        set(&mut t.comment, &self.comment);
+        if let Some(b) = self.bpm {
+            t.bpm = (b > 0.0).then_some(b);
+        }
         if let Some(y) = self.year {
             t.year = (y > 0).then_some(y);
         }
@@ -327,7 +434,7 @@ impl TagEdit {
 }
 
 /// An error with its causes under it, as `failed to write to file: Permission denied`.
-fn why(e: &dyn std::error::Error) -> String {
+pub fn why(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut source = e.source();
     while let Some(e) = source {
@@ -361,6 +468,20 @@ pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<(), String> {
     text(tag, &edit.album, |t, v| t.set_album(v), |t| t.remove_album());
     text(tag, &edit.genre, |t, v| t.set_genre(v), |t| t.remove_genre());
     text(tag, &edit.album_artist, |t, v| { t.insert_text(ItemKey::AlbumArtist, v); }, |t| t.remove_key(ItemKey::AlbumArtist));
+    text(tag, &edit.composer, |t, v| { t.insert_text(ItemKey::Composer, v); }, |t| t.remove_key(ItemKey::Composer));
+    text(tag, &edit.performer, |t, v| { t.insert_text(ItemKey::Performer, v); }, |t| t.remove_key(ItemKey::Performer));
+    text(tag, &edit.conductor, |t, v| { t.insert_text(ItemKey::Conductor, v); }, |t| t.remove_key(ItemKey::Conductor));
+    text(tag, &edit.grouping, |t, v| { t.insert_text(ItemKey::ContentGroup, v); }, |t| t.remove_key(ItemKey::ContentGroup));
+    text(tag, &edit.comment, |t, v| { t.insert_text(ItemKey::Comment, v); }, |t| t.remove_key(ItemKey::Comment));
+    if let Some(b) = edit.bpm {
+        // Some formats hold whole beats only, some either; each takes the kind it knows.
+        tag.remove_key(ItemKey::Bpm);
+        tag.remove_key(ItemKey::IntegerBpm);
+        if b > 0.0 {
+            tag.insert_text(ItemKey::Bpm, crate::tags::trim_number(f64::from(b)));
+            tag.insert_text(ItemKey::IntegerBpm, format!("{b:.0}"));
+        }
+    }
     match edit.year {
         Some(0) => tag.remove_date(),
         Some(y) => tag.set_date(lofty::tag::items::Timestamp { year: y.min(u32::from(u16::MAX)) as u16, ..Default::default() }),
@@ -461,6 +582,13 @@ pub fn load(path: &Path) -> Library {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Library::default(),
         Err(e) => unreadable(&e),
     };
+    if lib.tags_read < TAGS_READ {
+        lib.tags_read = TAGS_READ;
+        // A file with no known time is read again by the next scan.
+        for t in &mut lib.tracks {
+            t.modified = None;
+        }
+    }
     lib.reindex();
     lib
 }
@@ -551,6 +679,24 @@ mod tests {
         let edit = TagEdit { title: Some(String::new()), ..TagEdit::default() };
         edit.apply(&mut t);
         assert_eq!(t.title, "Some Song");
+    }
+
+    #[test]
+    fn ratings_drift_with_plays_and_skips() {
+        let mut t = track("/m/a.mp3");
+        t.nudge_rating(true);
+        assert_eq!(t.rating, 4);
+        for _ in 0..4 {
+            t.nudge_rating(true);
+        }
+        assert_eq!(t.rating, 5);
+        for _ in 0..12 {
+            t.nudge_rating(false);
+        }
+        assert_eq!(t.rating, 1);
+        t.nudge_rating(true);
+        t.rate(3);
+        assert_eq!((t.rating, t.score), (3, None));
     }
 
     #[test]

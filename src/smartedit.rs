@@ -64,6 +64,15 @@ pub fn open_new(s: &mut State) {
     s.dialog = Some(Dialog::SmartEditor);
 }
 
+/// A new smart playlist of what the search field finds.
+pub fn open_search(s: &mut State) {
+    let text = s.search.text.trim().to_string();
+    let rules = vec![Rule { field: Field::Search, op: Op::Matches, value: text.clone() }];
+    s.menu = None;
+    s.smart_edit = Some(Draft::of(None, &SmartList { name: text, rules, ..SmartList::default() }));
+    s.dialog = Some(Dialog::SmartEditor);
+}
+
 pub fn open_edit(s: &mut State, id: u64) {
     let Some(l) = s.lib.smart_list(id) else { return };
     s.smart_edit = Some(Draft::of(Some(id), l));
@@ -142,7 +151,7 @@ fn rule_row(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, r: &RuleDraft, al
             }
         });
     });
-    let wide = r.field.kind() == Kind::Text;
+    let wide = matches!(r.field.kind(), Kind::Text | Kind::Search);
     let value = TextInput::new(&r.value)
         .label("Value")
         .width(Some(if wide { 160.0 } else { 70.0 }))

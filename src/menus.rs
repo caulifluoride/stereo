@@ -4,10 +4,12 @@
 
 use std::collections::HashSet;
 
+use rand::seq::SliceRandom;
 use rune::{El, FileDialogOptions, PointerPress, Tx};
 use rune_kit::{IconButton, IconButtonVariant, Kit, MenuItem, context_menu};
 
 use crate::dialogs::Dialog;
+use crate::filesdialog::{self, Tool};
 use crate::library::TrackId;
 use crate::party::Source;
 use crate::rows::View;
@@ -110,6 +112,14 @@ pub fn wrap(s: &State, k: &Kit, pane: El, layer: &mut Vec<El>) -> El {
         .item(MenuItem::new("Reload Tags from Files").disabled(n == 0).on_select(|s: &mut State| {
             close(s);
             reload_selected_tags(s);
+        }))
+        .item(MenuItem::new("Rename Files…").disabled(n == 0).on_select(|s: &mut State| filesdialog::open(s, Tool::Rename)))
+        .item(MenuItem::new("Tags from File Names…").disabled(n == 0).on_select(|s: &mut State| filesdialog::open(s, Tool::FromNames)))
+        .item(MenuItem::new("Number Tracks…").disabled(n == 0).on_select(|s: &mut State| filesdialog::open(s, Tool::Number)))
+        .item(MenuItem::new("Measure Loudness").disabled(n == 0 || s.measuring.is_some()).on_select(|s: &mut State| {
+            close(s);
+            let ids = s.selected_tracks();
+            s.measure(&ids);
         }))
         .item(MenuItem::new("Show in File Manager").disabled(n != 1).on_select(|s: &mut State| {
             close(s);
@@ -294,6 +304,9 @@ pub fn source_menu(s: &State, k: &Kit, list: El, layer: &mut Vec<El>) -> El {
         m = m.item(MenuItem::new("Export Playlist…").on_select_tx(move |s: &mut State, tx: &mut Tx| {
             close(s);
             export_playlist(s, v, tx);
+        })).item(MenuItem::new("Copy Songs to Folder…").on_select_tx(move |s: &mut State, tx: &mut Tx| {
+            close(s);
+            copy_to_folder(s, v, tx);
         }));
     }
     if let Some(View::Playlist(id)) = view {
@@ -302,6 +315,29 @@ pub fn source_menu(s: &State, k: &Kit, list: El, layer: &mut Vec<El>) -> El {
             .item(MenuItem::new("Rename").on_select(move |s: &mut State| {
                 close(s);
                 sidebar::start_rename(s, id);
+            }))
+            .item(MenuItem::new("Shuffle Its Order").on_select(move |s: &mut State| {
+                close(s);
+                if let Some(p) = s.lib.playlist_mut(id) {
+                    p.tracks.shuffle(&mut s.rng);
+                }
+                s.changed();
+                s.refresh();
+            }))
+            .item(MenuItem::new("Remove Duplicates").on_select(move |s: &mut State| {
+                close(s);
+                if let Some(p) = s.lib.playlist_mut(id) {
+                    let before = p.tracks.len();
+                    let mut seen = HashSet::new();
+                    p.tracks.retain(|t| seen.insert(*t));
+                    let gone = before - p.tracks.len();
+                    s.notice = Some(match gone {
+                        0 => format!("“{}” has no song twice.", p.name),
+                        n => format!("Took {n} repeated {} out of “{}”.", if n == 1 { "song" } else { "songs" }, p.name),
+                    });
+                }
+                s.changed();
+                s.refresh();
             }))
             .item(MenuItem::new("Delete Playlist").danger(true).on_select(move |s: &mut State| {
                 close(s);
@@ -336,15 +372,82 @@ pub fn source_menu(s: &State, k: &Kit, list: El, layer: &mut Vec<El>) -> El {
     fill(m.on_close(close).build(k, layer))
 }
 
-/// Writes a playlist's songs, in the order they show, to an M3U file the user names.
+/// Moves the rows selected up or down one in a playlist or Up Next, keeping them selected.
+pub fn move_rows(s: &mut State, down: bool) {
+    // Only in the list's own order, unnarrowed, does a row have a place to move from.
+    if s.table.sort().is_some() || !s.search.text.trim().is_empty() {
+        return;
+    }
+    let mut sel = s.selected_rows();
+    let list = match s.view {
+        View::Playlist(id) => match s.lib.playlist_mut(id) {
+            Some(p) => &mut p.tracks,
+            None => return,
+        },
+        View::UpNext => &mut s.up_next,
+        _ => return,
+    };
+    if sel.is_empty() || list.len() != s.rows.len() || if down { sel.last() == Some(&(list.len() - 1)) } else { sel[0] == 0 } {
+        return;
+    }
+    if down {
+        for i in sel.iter_mut().rev() {
+            list.swap(*i, *i + 1);
+            *i += 1;
+        }
+    } else {
+        for i in &mut sel {
+            list.swap(*i, *i - 1);
+            *i -= 1;
+        }
+    }
+    s.changed();
+    s.refresh();
+    if s.view == View::UpNext {
+        s.sync_preload();
+    }
+    // Which copy of a song a key means can change as copies pass each other.
+    if s.selected_rows() != sel
+        && let Some(key) = s.row_keys.get(sel[0]).cloned()
+    {
+        s.table.select(key);
+    }
+}
+
+/// Copies a playlist's songs into a folder the user picks, numbered in order, on a worker.
+fn copy_to_folder(s: &mut State, view: View, tx: &mut Tx) {
+    let name = view.title(&s.lib, &s.settings.smart);
+    let songs: Vec<_> = crate::rows::source(&s.lib, view, &s.extra()).into_iter().filter_map(|id| s.lib.get(id)).map(|t| {
+        (t.path.clone(), if t.artist.is_empty() { t.title.clone() } else { format!("{} - {}", t.artist, t.title) })
+    }).collect();
+    let options = FileDialogOptions { title: format!("Copy “{name}” to Folder"), ..Default::default() };
+    tx.open_folder(options, move |s: &mut State, result, _| match result {
+        Ok(Some(dir)) => {
+            let (Some(wake), jobs) = (s.waker.clone(), s.jobs.clone()) else { return };
+            s.notice = Some(format!("Copying {} songs to {}…", songs.len(), dir.display()));
+            let (songs, name) = (songs.clone(), name.clone());
+            let _ = rune::task::spawn("stereo-copy", move || {
+                let (n, failed) = crate::filetools::export(&songs, &name, &dir);
+                let _ = jobs.send(crate::Job::Copied(n, dir, failed));
+                wake();
+            });
+        }
+        Ok(None) => {}
+        Err(e) => s.notice = Some(format!("Couldn't open the folder chooser: {e}")),
+    });
+}
+
+/// Writes a playlist's songs, in the order they show, to an M3U or XSPF file the user names.
 pub fn export_playlist(s: &mut State, view: View, tx: &mut Tx) {
     let ids = crate::rows::source(&s.lib, view, &s.extra());
     let name = view.title(&s.lib, &s.settings.smart);
     let text = crate::m3u::write(&s.lib, &ids);
-    let options = FileDialogOptions { title: "Export Playlist".into(), file_name: Some(format!("{name}.m3u8")), ..Default::default() }.filter("Playlists", &["m3u8", "m3u"]);
+    let options = FileDialogOptions { title: "Export Playlist".into(), file_name: Some(format!("{name}.m3u8")), ..Default::default() }.filter("Playlists", &["m3u8", "m3u", "xspf"]);
+    let xspf = crate::m3u::write_xspf(&s.lib, &ids, &name);
     tx.save_file(options, move |s: &mut State, result, _| match result {
         Ok(Some(path)) => {
-            if let Err(e) = std::fs::write(&path, &text) {
+            let as_xspf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xspf"));
+            if let Err(e) = std::fs::write(&path, if as_xspf { &xspf } else { &text }) {
                 s.notice = Some(format!("Couldn't write {}: {e}", path.display()));
             }
         }
@@ -353,15 +456,15 @@ pub fn export_playlist(s: &mut State, view: View, tx: &mut Tx) {
     });
 }
 
-/// Reads an M3U file into a new playlist named after it; songs not yet in the library are
+/// Reads an M3U, PLS or XSPF file into a new playlist named after it; songs not yet in the library are
 /// read in and join it.
 pub fn import_playlist(_: &mut State, tx: &mut Tx) {
-    let options = FileDialogOptions { title: "Import Playlist".into(), ..Default::default() }.filter("Playlists", &["m3u8", "m3u"]);
+    let options = FileDialogOptions { title: "Import Playlist".into(), ..Default::default() }.filter("Playlists", &["m3u8", "m3u", "pls", "xspf"]);
     tx.open_file(options, |s: &mut State, result, _| match result {
         Ok(Some(path)) => match std::fs::read(&path) {
             Ok(bytes) => {
                 let text = crate::m3u::decode(&bytes);
-                let files: Vec<_> = crate::m3u::read(&text, path.parent().unwrap_or(std::path::Path::new("/"))).into_iter().filter(|p| crate::library::is_audio(p)).collect();
+                let files: Vec<_> = crate::m3u::read_any(&text, path.parent().unwrap_or(std::path::Path::new("/"))).into_iter().filter(|p| crate::library::is_audio(p)).collect();
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| s.lib.untitled());
                 let id = s.lib.new_playlist(&name, Vec::new());
                 s.changed();
@@ -422,6 +525,7 @@ pub fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             close(s);
             crate::smartedit::open_new(s);
         }))
+        .item(MenuItem::new("Save Search as Smart Playlist…").disabled(s.search.text.trim().is_empty()).on_select(crate::smartedit::open_search))
         .item(MenuItem::new("Import Playlist…").on_select_tx(|s: &mut State, tx: &mut Tx| {
             close(s);
             import_playlist(s, tx);
@@ -431,6 +535,17 @@ pub fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             close(s);
             s.find_missing();
         }))
+        .item(match &s.measuring {
+            Some(_) => MenuItem::new("Stop Measuring Loudness").on_select(|s: &mut State| {
+                close(s);
+                s.stop_measuring();
+            }),
+            None => MenuItem::new("Measure Loudness of All Songs").disabled(s.lib.tracks.is_empty()).on_select(|s: &mut State| {
+                close(s);
+                let ids: Vec<TrackId> = s.lib.tracks.iter().map(|t| t.id).collect();
+                s.measure(&ids);
+            }),
+        })
         .item(MenuItem::new("Show Duplicates").on_select(|s: &mut State| {
             close(s);
             s.select_view(View::Duplicates);
@@ -462,6 +577,11 @@ pub fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             s.settings.artwork = !s.settings.artwork;
             s.settings_changed();
         }))
+        .item(MenuItem::new("Show Lyrics").checked(s.settings.lyrics).shortcut("Ctrl+Y").on_select(|s: &mut State| {
+            close(s);
+            s.toggle_lyrics();
+        }))
+        .item(MenuItem::new("Bookmarks…").shortcut("Ctrl+D").disabled(s.now.is_none()).on_select(crate::dialogs::open_bookmarks))
         .item(MenuItem::new("Go to Current Song").shortcut("Ctrl+L").disabled(s.now.is_none()).on_select_tx(|s: &mut State, tx: &mut Tx| {
             close(s);
             s.reveal_now(tx);

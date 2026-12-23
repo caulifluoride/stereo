@@ -5,12 +5,12 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use rune::{El, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit, ScrollBar};
+use rune::{El, ScrollSpec, TextEdit, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, IconButton, IconButtonVariant, Kit, ScrollBar, TextInput};
 
-use crate::State;
 use crate::control::Sleep;
-use crate::library::TrackId;
+use crate::library::{Bookmark, TrackId};
+use crate::{State, icons};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Dialog {
@@ -21,6 +21,10 @@ pub enum Dialog {
     Info,
     SmartEditor,
     Sleep,
+    /// Rename Files and its like.
+    Files,
+    /// Places in the song playing.
+    Bookmarks,
     /// A notice in full, to read and copy.
     Notice(String),
 }
@@ -32,7 +36,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Return or double-click", "Play the selected song"),
     ("Ctrl+1 … Ctrl+5, Ctrl+0", "Rate the selection, or clear its rating"),
     ("Delete", "Remove the selection from the playlist or Party Shuffle"),
-    ("Alt+Up / Alt+Down", "Move a Party Shuffle song up or down"),
+    ("Alt+Up / Alt+Down", "Move songs up or down in a playlist, Up Next or Party Shuffle"),
     ("Ctrl+I", "Get Info on the selection"),
     ("Ctrl+Shift+Return", "Play the selection next (Up Next)"),
     ("Ctrl+F", "Search"),
@@ -41,6 +45,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+,", "Settings"),
     ("Ctrl+O", "Add a folder to the library"),
     ("Ctrl+B / Ctrl+G", "Show or hide the browser / the artwork"),
+    ("Ctrl+Y", "Show or hide the lyrics"),
+    ("Ctrl+D", "Bookmarks in the song playing"),
     ("Ctrl+P", "Show Party Shuffle"),
 ];
 
@@ -80,6 +86,54 @@ fn sleep_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     KitDialog::new("sleep", "Sleep Timer").description("Stop the music after a while.").child(body).width(460.0).fit().open(true).on_close(close).build(k, layer);
 }
 
+pub fn open_bookmarks(s: &mut State) {
+    s.menu = None;
+    if s.now.is_some() {
+        s.scratch = TextEdit::new("");
+        s.dialog = Some(Dialog::Bookmarks);
+    }
+}
+
+fn add_bookmark(s: &mut State) {
+    let (at, name) = (s.pos, s.scratch.text.trim().to_string());
+    if let Some(t) = s.now.and_then(|n| s.lib.get_mut(n.track)) {
+        t.bookmarks.push(Bookmark { at, name });
+        t.bookmarks.sort_by(|a, b| a.at.total_cmp(&b.at));
+        s.scratch = TextEdit::new("");
+        s.changed();
+    }
+}
+
+fn bookmarks(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(t) = s.now.and_then(|n| s.lib.get(n.track)) else { return };
+    let mut list = col().key("bookmark-list").w_full().gap(4.0);
+    for (i, b) in t.bookmarks.iter().enumerate() {
+        let (id, at, gone) = (t.id, b.at, b.clone());
+        list = list.child(row().key(format!("bookmark-{i}")).w_full().gap(8.0).center_y()
+            .child(Button::new(crate::lcd::clock(at)).variant(ButtonVariant::Outline).control_size(ControlSize::Small).on_press(move |s: &mut State| {
+                if s.now.is_some_and(|n| n.track == id) {
+                    s.seek(at);
+                }
+            }).build(k).key("go"))
+            .child(text(b.name.clone()).font(k.ty.ui).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+            .child(IconButton::new(&icons::MINUS).variant(IconButtonVariant::GhostMuted).label("Remove bookmark").help("Remove bookmark").on_press(move |s: &mut State| {
+                if let Some(t) = s.lib.get_mut(id) {
+                    t.bookmarks.retain(|b| *b != gone);
+                    s.changed();
+                }
+            }).build(k).key("remove")));
+    }
+    if t.bookmarks.is_empty() {
+        list = list.child(text("No bookmarks in this song yet.").font(k.ty.ui).color(k.c.text_muted));
+    }
+    let list = col().key("bookmark-scroll").w_full().max_h(260.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar(k);
+    let add = row().key("bookmark-add").w_full().gap(8.0).center_y()
+        .child(TextInput::new(&s.scratch).label("Name").placeholder("Name (optional)").width(Some(260.0)).on_edit(|s: &mut State| &mut s.scratch).on_submit(|s: &mut State, _| add_bookmark(s)).build(k).key("bookmark-name"))
+        .child(Button::new("Add Here").variant(ButtonVariant::Contrast).on_press(add_bookmark).build(k).key("bookmark-here"));
+    let body = col().w_full().px(16.0).pb(16.0).gap(12.0).child(list).child(add);
+    KitDialog::new("bookmarks", "Bookmarks").description(t.title.clone()).child(body).width(420.0).fit().open(true).on_close(close).build(k, layer);
+}
+
 pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(d) = &s.dialog else { return };
     match d {
@@ -87,6 +141,8 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
         Dialog::Info => crate::info::layer(s, k, layer),
         Dialog::SmartEditor => crate::smartedit::layer(s, k, layer),
         Dialog::Sleep => sleep_dialog(s, k, layer),
+        Dialog::Files => crate::filesdialog::layer(s, k, layer),
+        Dialog::Bookmarks => bookmarks(s, k, layer),
         Dialog::ConfirmRemove(ids) => {
             let n = ids.len();
             let what = if n == 1 { "this song".to_string() } else { format!("these {n} songs") };

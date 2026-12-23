@@ -9,27 +9,32 @@ use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row, spacer, te
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit, ScrollBar, TextInput};
 
 use crate::dialogs::Dialog;
-use crate::library::{TagEdit, Track, TrackId, write_tags};
+use crate::library::{TagEdit, Track, TrackId};
 use crate::rows::View;
-use crate::{Job, State, lcd, partyview};
+use crate::{State, lcd, partyview};
 
-const FIELDS: [&str; 8] = ["Name", "Artist", "Album", "Album Artist", "Genre", "Year", "Track", "Disc"];
+const FIELDS: [&str; N] = ["Name", "Artist", "Album", "Album Artist", "Genre", "Year", "Track", "Disc", "BPM", "Composer", "Performer", "Conductor", "Grouping", "Comment"];
+const N: usize = 14;
+/// The fields that hold numbers, and are as narrow as one.
+const NUMBERS: std::ops::RangeInclusive<usize> = 5..=8;
 
 pub struct Draft {
     pub ids: Vec<TrackId>,
-    pub edits: [TextEdit; 8],
+    pub edits: [TextEdit; N],
     /// What each field held when the window opened (empty where the songs disagree).
-    original: [String; 8],
-    mixed: [bool; 8],
+    original: [String; N],
+    mixed: [bool; N],
     /// New artwork for every song, or `Some(None)` to take it out.
     cover: Option<Option<Vec<u8>>>,
     /// Some of the songs' files can't be written (read-only, or held open elsewhere).
     unwritable: bool,
 }
 
-fn values(t: &Track) -> [String; 8] {
+fn values(t: &Track) -> [String; N] {
     let n = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
-    [t.title.clone(), t.artist.clone(), t.album.clone(), t.album_artist.clone(), t.genre.clone(), n(t.year), n(t.track_no), n(t.disc_no)]
+    [t.title.clone(), t.artist.clone(), t.album.clone(), t.album_artist.clone(), t.genre.clone(), n(t.year), n(t.track_no), n(t.disc_no),
+        t.bpm.map(|b| crate::tags::trim_number(f64::from(b))).unwrap_or_default(),
+        t.composer.clone(), t.performer.clone(), t.conductor.clone(), t.grouping.clone(), t.comment.clone()]
 }
 
 /// Opens Get Info on the songs selected.
@@ -43,7 +48,7 @@ pub fn open(s: &mut State) {
     let ts: Vec<&Track> = ids.iter().filter_map(|&id| s.lib.get(id)).collect();
     let Some(first) = ts.first() else { return };
     let mut original = values(first);
-    let mut mixed = [false; 8];
+    let mut mixed = [false; N];
     for t in &ts[1..] {
         for (i, v) in values(t).into_iter().enumerate() {
             if v != original[i] {
@@ -93,6 +98,12 @@ fn edit(d: &Draft) -> TagEdit {
         year: num(5),
         track_no: num(6),
         disc_no: num(7),
+        bpm: changed(8).and_then(|v| if v.is_empty() { Some(0.0) } else { v.replace(',', ".").parse().ok().filter(|b: &f32| b.is_finite() && *b >= 0.0) }),
+        composer: changed(9),
+        performer: changed(10),
+        conductor: changed(11),
+        grouping: changed(12),
+        comment: changed(13),
         cover: d.cover.clone(),
     }
 }
@@ -104,21 +115,7 @@ fn save(s: &mut State) {
     if e.is_empty() {
         return;
     }
-    let mut files = Vec::new();
-    for &id in &d.ids {
-        if let Some(t) = s.lib.get_mut(id) {
-            e.apply(t);
-            files.push(t.path.clone());
-        }
-    }
-    s.changed();
-    s.refresh();
-    let (Some(wake), jobs) = (s.waker.clone(), s.jobs.clone()) else { return };
-    let _ = rune::task::spawn("stereo-tags", move || {
-        let failed: Vec<String> = files.iter().filter_map(|p| write_tags(p, &e).err().map(|why| format!("{}: {why}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))).collect();
-        let _ = jobs.send(Job::TagsWritten(failed));
-        wake();
-    });
+    s.write_edits(d.ids.iter().map(|&id| (id, e.clone())).collect());
 }
 
 fn choose_art(_: &mut State, tx: &mut Tx) {
@@ -143,7 +140,7 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let title = if n == 1 { s.lib.get(d.ids[0]).map_or_else(|| "Get Info".into(), |t| t.title.clone()) } else { format!("{n} Songs") };
     let mut form = col().key("info-fields").w_full().gap(8.0);
     for (i, name) in FIELDS.iter().enumerate() {
-        let width = if i >= 5 { 80.0 } else { 320.0 };
+        let width = if NUMBERS.contains(&i) { 80.0 } else { 320.0 };
         let input = TextInput::new(&d.edits[i])
             .label(*name)
             .placeholder(if d.mixed[i] { "Mixed" } else { "" })
@@ -177,8 +174,17 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if n == 1
         && let Some(t) = s.lib.get(d.ids[0])
     {
-        let kind = t.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-        let facts = format!("{kind}, {}, {:.1} MB · played {} times, skipped {}", lcd::clock(t.duration), t.size as f64 / 1e6, t.plays, t.skips);
+        let mut facts = format!("{}, {}, {:.1} MB", t.kind(), lcd::clock(t.duration), t.size as f64 / 1e6);
+        if let Some(b) = t.bitrate {
+            facts.push_str(&format!(", {b} kbps"));
+        }
+        if let Some(r) = t.sample_rate {
+            facts.push_str(&format!(", {} kHz", crate::tags::trim_number(f64::from(r) / 1000.0)));
+        }
+        if let Some(d) = t.bit_depth {
+            facts.push_str(&format!(", {d}-bit"));
+        }
+        facts.push_str(&format!(" · played {} times, skipped {}", t.plays, t.skips));
         form = form
             .child(row().w_full().gap(12.0).child(text("Kind").font(k.ty.ui).color(k.c.text_muted).w(96.0).align(rune::Align::End)).child(text(facts).font(k.ty.small).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)))
             .child(row().w_full().gap(12.0).child(text("Where").font(k.ty.ui).color(k.c.text_muted).w(96.0).align(rune::Align::End)).child(text(t.path.display().to_string()).font(k.ty.small).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)));
@@ -220,13 +226,15 @@ pub fn layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
 mod tests {
     use super::*;
 
-    fn draft(original: [&str; 8], mixed: [bool; 8], now: [&str; 8]) -> Draft {
-        Draft { ids: vec![1], edits: now.map(TextEdit::new), original: original.map(String::from), mixed, cover: None, unwritable: false }
+    fn draft(original: [&str; 8], mixed: [bool; N], now: [&str; 8]) -> Draft {
+        let all = |a: [&str; 8]| -> [String; N] { std::array::from_fn(|i| a.get(i).copied().unwrap_or_default().to_string()) };
+        let (original, now) = (all(original), all(now));
+        Draft { ids: vec![1], edits: now.map(TextEdit::new), original, mixed, cover: None, unwritable: false }
     }
 
     #[test]
     fn only_fields_that_changed_are_written() {
-        let d = draft(["T", "A", "Al", "", "Pop", "2001", "3", ""], [false; 8], ["T", "B", "Al", "", "", "2002", "3/12", ""]);
+        let d = draft(["T", "A", "Al", "", "Pop", "2001", "3", ""], [false; N], ["T", "B", "Al", "", "", "2002", "3/12", ""]);
         let e = edit(&d);
         assert_eq!(e.title, None);
         assert_eq!(e.artist.as_deref(), Some("B"));
@@ -238,7 +246,7 @@ mod tests {
 
     #[test]
     fn clearing_the_title_is_a_change_too() {
-        let d = draft(["T", "A", "", "", "", "", "", ""], [false; 8], ["", "A", "", "", "", "", "", ""]);
+        let d = draft(["T", "A", "", "", "", "", "", ""], [false; N], ["", "A", "", "", "", "", "", ""]);
         let e = edit(&d);
         assert_eq!(e.title.as_deref(), Some(""), "an emptied name clears it, as the other fields do");
         assert!(!e.is_empty());
@@ -246,7 +254,7 @@ mod tests {
 
     #[test]
     fn mixed_fields_change_only_when_typed_in() {
-        let mut mixed = [false; 8];
+        let mut mixed = [false; N];
         mixed[2] = true;
         mixed[5] = true;
         let d = draft(["T", "A", "", "", "", "", "", ""], mixed, ["T", "A", "", "", "", "1999", "", ""]);
