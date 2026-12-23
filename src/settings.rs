@@ -30,6 +30,11 @@ pub struct Resume {
     pub track: TrackId,
     pub at: f32,
     pub party: bool,
+    /// It had counted its play, and been scrobbled, before Stereo closed.
+    #[serde(default)]
+    pub counted: bool,
+    #[serde(default)]
+    pub scrobbled: bool,
 }
 
 /// What happens to the song that was playing when Stereo opens.

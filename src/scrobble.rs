@@ -1,13 +1,17 @@
 //! Scrobbling: telling Last.fm and ListenBrainz what's playing and what played. A song counts
 //! once it's longer than 30 seconds and has played half its length or four minutes, the rule
 //! both services ask for. Requests go out on a worker thread; scrobbles that fail (offline, a
-//! service down) wait there and go out again with the next one, or a minute later.
+//! service down) wait there and go out again with the next one, or a minute later. Those
+//! waiting are kept in `scrobbles.json` beside the library, so they outlast a restart; one a
+//! service refuses outright is dropped.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::library::Track;
@@ -43,7 +47,7 @@ impl To {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Song {
     artist: String,
     title: String,
@@ -66,6 +70,28 @@ impl Song {
     }
 }
 
+/// A scrobble to send, and the services still to take it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Waiting {
+    song: Song,
+    /// When it started, in Unix seconds.
+    at: u64,
+    lastfm: bool,
+    listenbrainz: bool,
+}
+
+/// The most scrobbles kept waiting: weeks of listening.
+const MOST: usize = 5000;
+
+/// Why a service didn't take a scrobble.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// It may yet: offline, the service is down, or the sign-in needs renewing.
+    Later(String),
+    /// It never will.
+    Never(String),
+}
+
 enum Work {
     NowPlaying(To, Song),
     Scrobble(To, Song, u64),
@@ -81,10 +107,13 @@ impl Scrobbler {
         Scrobbler { tx: None }
     }
 
-    /// The worker, reporting results through `jobs`.
-    pub fn start(jobs: Sender<Job>, wake: rune::Waker) -> Scrobbler {
+    /// The worker, reporting results through `jobs`. Scrobbles left waiting last time go out
+    /// to the services set up in `s`.
+    pub fn start(s: &Settings, jobs: Sender<Job>, wake: rune::Waker) -> Scrobbler {
+        let to = To::from(s);
+        let file = crate::library::path().map(|p| p.with_file_name("scrobbles.json"));
         let (tx, rx) = channel();
-        let ok = std::thread::Builder::new().name("stereo-scrobble".into()).spawn(move || run(rx, jobs, wake)).is_ok();
+        let ok = std::thread::Builder::new().name("stereo-scrobble".into()).spawn(move || run(rx, to, file, jobs, wake)).is_ok();
         Scrobbler { tx: ok.then_some(tx) }
     }
 
@@ -104,7 +133,8 @@ impl Scrobbler {
     /// Scrobbles `t`, which started at Unix second `started`.
     pub fn scrobble(&self, s: &Settings, t: &Track, started: u64) {
         let to = To::from(s);
-        if to.any() {
+        // Neither service takes a song without a name or an artist.
+        if to.any() && !t.artist.is_empty() && !t.title.is_empty() {
             self.send(Work::Scrobble(to, Song::of(t), started));
         }
     }
@@ -127,19 +157,23 @@ fn signature(params: &BTreeMap<&str, String>, secret: &str) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn lastfm(method: &str, mut params: BTreeMap<&'static str, String>, api_key: &str, secret: &str) -> Result<Value, String> {
+fn lastfm(method: &str, mut params: BTreeMap<&'static str, String>, api_key: &str, secret: &str) -> Result<Value, Refusal> {
     params.insert("method", method.to_string());
     params.insert("api_key", api_key.to_string());
     let sig = signature(&params, secret);
     params.insert("api_sig", sig);
     params.insert("format", "json".into());
-    let mut resp = net::agent().post(LASTFM).send_form(params.iter().map(|(k, v)| (*k, v.as_str()))).map_err(|e| e.to_string())?;
-    let body: Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    let mut resp = net::agent().post(LASTFM).send_form(params.iter().map(|(k, v)| (*k, v.as_str()))).map_err(|e| Refusal::Later(e.to_string()))?;
+    let body: Value = resp.body_mut().read_json().map_err(|e| Refusal::Later(e.to_string()))?;
     if let Some(msg) = body.get("message").and_then(Value::as_str).filter(|_| body.get("error").is_some()) {
-        return Err(msg.to_string());
+        return Err(match body["error"].as_u64() {
+            // Invalid parameters or resource: this song will never do.
+            Some(6 | 7) => Refusal::Never(msg.to_string()),
+            _ => Refusal::Later(msg.to_string()),
+        });
     }
     if !resp.status().is_success() {
-        return Err(format!("Last.fm answered {}", resp.status()));
+        return Err(Refusal::Later(format!("Last.fm answered {}", resp.status())));
     }
     Ok(body)
 }
@@ -163,7 +197,7 @@ fn lastfm_song(song: &Song) -> BTreeMap<&'static str, String> {
     p
 }
 
-fn listenbrainz(token: &str, kind: &str, song: &Song, at: Option<u64>) -> Result<(), String> {
+fn listenbrainz(token: &str, kind: &str, song: &Song, at: Option<u64>) -> Result<(), Refusal> {
     let mut listen = json!({
         "track_metadata": {
             "artist_name": song.artist,
@@ -184,39 +218,75 @@ fn listenbrainz(token: &str, kind: &str, song: &Song, at: Option<u64>) -> Result
         .post(LISTENBRAINZ)
         .header("Authorization", format!("Token {token}"))
         .send_json(json!({ "listen_type": kind, "payload": [listen] }))
-        .map_err(|e| e.to_string())?;
-    if resp.status().is_success() { Ok(()) } else { Err(format!("ListenBrainz answered {}", resp.status())) }
+        .map_err(|e| Refusal::Later(e.to_string()))?;
+    let why = format!("ListenBrainz answered {}", resp.status());
+    match resp.status().as_u16() {
+        200..=299 => Ok(()),
+        400 => Err(Refusal::Never(why)),
+        _ => Err(Refusal::Later(why)),
+    }
 }
 
-/// Sends one scrobble to every service set up. Returns the services it failed for.
-fn scrobble(to: &To, song: &Song, at: u64) -> (To, Option<String>) {
-    let mut failed = To::default();
-    let mut why = None;
-    if let Some((key, secret, sk)) = &to.lastfm {
-        let mut p = lastfm_song(song);
-        p.insert("timestamp", at.to_string());
-        p.insert("sk", sk.clone());
-        if let Err(e) = lastfm("track.scrobble", p, key, secret) {
-            failed.lastfm = to.lastfm.clone();
-            why = Some(format!("Last.fm: {e}"));
+impl Waiting {
+    /// Notes how service `name` answered. Returns whether it's still to be sent there, and
+    /// what went wrong.
+    fn outcome(name: &str, r: Result<(), Refusal>) -> (bool, Option<String>) {
+        match r {
+            Ok(()) => (false, None),
+            Err(Refusal::Never(e)) => (false, Some(format!("{name} refused one: {e}"))),
+            Err(Refusal::Later(e)) => (true, Some(format!("{name}: {e}"))),
         }
     }
-    if let Some(token) = &to.listenbrainz
-        && let Err(e) = listenbrainz(token, "single", song, Some(at))
-    {
-        failed.listenbrainz = Some(token.clone());
-        why = Some(format!("ListenBrainz: {e}"));
+
+    /// Sends it to each service still to take it, among those set up. Returns what went wrong.
+    fn send(&mut self, to: &To) -> Option<String> {
+        let mut why = None;
+        if let (true, Some((key, secret, sk))) = (self.lastfm, &to.lastfm) {
+            let mut p = lastfm_song(&self.song);
+            p.insert("timestamp", self.at.to_string());
+            p.insert("sk", sk.clone());
+            (self.lastfm, why) = Waiting::outcome("Last.fm", lastfm("track.scrobble", p, key, secret).map(drop));
+        }
+        if let (true, Some(token)) = (self.listenbrainz, &to.listenbrainz) {
+            let (left, e) = Waiting::outcome("ListenBrainz", listenbrainz(token, "single", &self.song, Some(self.at)));
+            self.listenbrainz = left;
+            why = e.or(why);
+        }
+        why
     }
-    (failed, why)
 }
 
-fn run(rx: Receiver<Work>, jobs: Sender<Job>, wake: rune::Waker) {
+fn load(file: Option<&Path>) -> Vec<Waiting> {
+    file.and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn keep(file: Option<&Path>, waiting: &[Waiting]) {
+    let Some(file) = file else { return };
+    let saved = if waiting.is_empty() {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        serde_json::to_vec(waiting).map_err(std::io::Error::from).and_then(|b| crate::store::write(file, &b))
+    };
+    if let Err(e) = saved {
+        eprintln!("stereo: couldn't keep the scrobbles waiting: {e}");
+    }
+}
+
+/// Drops the oldest past the most kept.
+fn trim(waiting: &mut Vec<Waiting>) {
+    waiting.drain(..waiting.len().saturating_sub(MOST));
+}
+
+fn run(rx: Receiver<Work>, mut to: To, file: Option<PathBuf>, jobs: Sender<Job>, wake: rune::Waker) {
     let report = |j: Job| {
         let _ = jobs.send(j);
         wake();
     };
-    // Scrobbles waiting to go out again.
-    let mut waiting: Vec<(To, Song, u64)> = Vec::new();
+    // Scrobbles waiting to go out, or to go out again.
+    let mut waiting = load(file.as_deref());
     loop {
         let work = match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(w) => Some(w),
@@ -224,7 +294,8 @@ fn run(rx: Receiver<Work>, jobs: Sender<Job>, wake: rune::Waker) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         match work {
-            Some(Work::NowPlaying(to, song)) => {
+            Some(Work::NowPlaying(now, song)) => {
+                to = now;
                 if let Some((key, secret, sk)) = &to.lastfm {
                     let mut p = lastfm_song(&song);
                     p.insert("sk", sk.clone());
@@ -234,29 +305,44 @@ fn run(rx: Receiver<Work>, jobs: Sender<Job>, wake: rune::Waker) {
                     let _ = listenbrainz(token, "playing_now", &song, None);
                 }
             }
-            Some(Work::Scrobble(to, song, at)) => waiting.push((to, song, at)),
+            Some(Work::Scrobble(now, song, at)) => {
+                to = now;
+                waiting.push(Waiting { song, at, lastfm: to.lastfm.is_some(), listenbrainz: to.listenbrainz.is_some() });
+                trim(&mut waiting);
+                // Kept before it's sent, in case Stereo closes on the way.
+                keep(file.as_deref(), &waiting);
+            }
             Some(Work::Login { api_key, secret, user, password }) => {
                 let mut p = BTreeMap::new();
                 p.insert("username", user);
                 p.insert("password", password);
                 let answer = lastfm("auth.getMobileSession", p, &api_key, &secret)
+                    .map_err(|e| match e {
+                        Refusal::Later(e) | Refusal::Never(e) => e,
+                    })
                     .and_then(|v| v["session"]["key"].as_str().map(str::to_string).ok_or_else(|| "Last.fm sent no session".to_string()));
                 report(Job::LastFm(answer));
             }
             None => {}
         }
-        let mut still = Vec::new();
-        let mut last_error = None;
-        for (to, song, at) in waiting.drain(..) {
-            let (failed, why) = scrobble(&to, &song, at);
-            if failed.any() {
-                still.push((failed, song, at));
-            }
-            last_error = why.or(last_error);
+        if waiting.is_empty() || !to.any() {
+            continue;
         }
-        // A day's worth at most; older ones are past what the services take anyway.
-        still.truncate(500);
-        waiting = still;
+        let before = waiting.clone();
+        let mut last_error = None;
+        for w in &mut waiting {
+            let why = w.send(&to);
+            let stuck = why.is_some() && (w.lastfm || w.listenbrainz);
+            last_error = why.or(last_error);
+            // One that has to wait means the rest would too.
+            if stuck {
+                break;
+            }
+        }
+        waiting.retain(|w| w.lastfm || w.listenbrainz);
+        if waiting != before {
+            keep(file.as_deref(), &waiting);
+        }
         if let Some(e) = last_error {
             report(Job::ScrobbleFailed(e));
         }
@@ -274,6 +360,31 @@ mod tests {
         assert!(due(100.0, 200.0));
         assert!(due(240.0, 900.0));
         assert!(!due(239.0, 900.0));
+    }
+
+    fn waiting(at: u64) -> Waiting {
+        let song = Song { artist: "A".into(), title: "T".into(), album: String::new(), album_artist: String::new(), duration: 60.0, track_no: None };
+        Waiting { song, at, lastfm: true, listenbrainz: false }
+    }
+
+    #[test]
+    fn scrobbles_waiting_outlast_a_restart_and_the_oldest_go_first() {
+        let file = std::env::temp_dir().join(format!("stereo-scrobbles-{}.json", std::process::id()));
+        let some = vec![waiting(1), waiting(2)];
+        keep(Some(&file), &some);
+        assert_eq!(load(Some(&file)), some);
+        keep(Some(&file), &[]);
+        assert!(!file.exists());
+        let mut many: Vec<Waiting> = (0..MOST as u64 + 3).map(waiting).collect();
+        trim(&mut many);
+        assert_eq!((many.len(), many[0].at), (MOST, 3));
+    }
+
+    #[test]
+    fn a_refused_scrobble_is_dropped_and_a_delayed_one_waits() {
+        assert!(!Waiting::outcome("x", Ok(())).0);
+        assert!(!Waiting::outcome("x", Err(Refusal::Never("bad".into()))).0);
+        assert!(Waiting::outcome("x", Err(Refusal::Later("offline".into()))).0);
     }
 
     #[test]

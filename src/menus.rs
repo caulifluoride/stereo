@@ -59,8 +59,7 @@ pub fn wrap(s: &State, k: &Kit, pane: El, layer: &mut Vec<El>) -> El {
         .min_width(250.0)
         .item(MenuItem::new("Play").on_select(|s: &mut State| {
             close(s);
-            let first = s.selected_tracks().first().copied();
-            if let Some(i) = first.and_then(|id| s.rows.iter().position(|&r| r == id)) {
+            if let Some(&i) = s.selected_rows().first() {
                 s.play_row(i);
             }
         }))
@@ -169,10 +168,15 @@ pub fn show_file(s: &mut State) {
     }
 }
 
+/// The keys of the rows selected.
+fn selected_keys(s: &State) -> HashSet<String> {
+    s.selected_rows().into_iter().map(|i| s.row_keys[i].clone()).collect()
+}
+
 /// Takes the selected rows out of Up Next, by position, so one of two copies can go.
 pub fn remove_from_up_next(s: &mut State) {
-    let sel: HashSet<TrackId> = s.selected_tracks().into_iter().collect();
-    s.up_next.retain(|t| !sel.contains(t));
+    let sel = selected_keys(s);
+    crate::rows::remove_keys(&mut s.up_next, &sel);
     s.table.clear_selection();
     s.up_next_changed();
 }
@@ -187,9 +191,9 @@ pub fn add_to_playlist(s: &mut State, id: u64, ids: &[TrackId]) {
 
 /// Takes the selected rows out of playlist `id`, by position, so one of two copies can go.
 pub fn remove_from_playlist(s: &mut State, id: u64) {
-    let sel: HashSet<TrackId> = s.selected_tracks().into_iter().collect();
+    let sel = selected_keys(s);
     if let Some(p) = s.lib.playlist_mut(id) {
-        p.tracks.retain(|t| !sel.contains(t));
+        crate::rows::remove_keys(&mut p.tracks, &sel);
     }
     s.table.clear_selection();
     s.changed();
@@ -356,7 +360,7 @@ pub fn import_playlist(_: &mut State, tx: &mut Tx) {
     tx.open_file(options, |s: &mut State, result, _| match result {
         Ok(Some(path)) => match std::fs::read(&path) {
             Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
+                let text = crate::m3u::decode(&bytes);
                 let files: Vec<_> = crate::m3u::read(&text, path.parent().unwrap_or(std::path::Path::new("/"))).into_iter().filter(|p| crate::library::is_audio(p)).collect();
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| s.lib.untitled());
                 let id = s.lib.new_playlist(&name, Vec::new());
@@ -403,8 +407,7 @@ pub fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }))
         .item(MenuItem::new("Check Folders for New Songs").disabled(s.lib.folders.is_empty() || s.scan.is_some()).on_select(|s: &mut State| {
             close(s);
-            let folders = s.lib.folders.clone();
-            s.import(folders);
+            s.rescan();
         }))
         .item(MenuItem::new("Reload Tags from Files").disabled(s.lib.tracks.is_empty()).on_select(|s: &mut State| {
             close(s);

@@ -12,11 +12,10 @@ use crate::rows::View;
 use crate::settings::COLUMNS;
 use crate::{State, icons, lcd};
 
-/// Selects row `id` under a right-click (unless it's already part of the selection) and opens
+/// Selects row `key` under a right-click (unless it's already part of the selection) and opens
 /// the track menu there.
-fn track_menu(s: &mut State, id: TrackId, at: PointerPress) {
-    let key = id.to_string();
-    if !s.table.is_selected(&key) {
+fn track_menu(s: &mut State, key: &str, at: PointerPress) {
+    if !s.table.is_selected(key) {
         s.table.select(key);
     }
     s.menu = Some(Menu::Tracks { at });
@@ -120,7 +119,7 @@ fn tracks_table(s: &State, k: &Kit) -> El {
     let kit = k.clone();
     // The position column means something where the list has an order of its own.
     let ordered = matches!(s.view, View::Playlist(_) | View::UpNext);
-    let mut t = Table::new(|s: &State| &s.table, |s: &mut State| &mut s.table, |s: &State| s.rows.len(), |s: &State, i| Cow::Owned(s.rows[i].to_string()))
+    let mut t = Table::new(|s: &State| &s.table, |s: &mut State| &mut s.table, |s: &State| s.rows.len(), |s: &State, i| Cow::Borrowed(s.row_keys[i].as_str()))
         .name("Songs")
         .style(style)
         .column(TableColumn::new("now", "").width(26.0).resizable(false));
@@ -133,7 +132,8 @@ fn tracks_table(s: &State, k: &Kit) -> El {
     t.cell(move |s: &State, i, col| {
         let id = s.rows[i];
         let Some(t) = s.lib.get(id) else { return Cell::text("") };
-        let menu = move |s: &mut State, p| track_menu(s, id, p);
+        let key = s.row_keys[i].clone();
+        let menu = move |s: &mut State, p| track_menu(s, &key, p);
         let (base, muted) = (style.text, style.muted);
         match col {
             "now" => now_mark(s, &kit, id),
@@ -158,7 +158,7 @@ fn tracks_table(s: &State, k: &Kit) -> El {
     .on_sort(|s: &mut State, _, _, _| s.refresh())
     .on_select(|s: &mut State, _, _| s.request_art())
     .on_open(|s: &mut State, id, _| {
-        if let Some(i) = id.parse().ok().and_then(|id: TrackId| s.rows.iter().position(|&r| r == id)) {
+        if let Some(i) = s.row_keys.iter().position(|k| k == id) {
             s.play_row(i);
         }
     })
@@ -234,7 +234,7 @@ impl Which {
 
 fn empty(k: &Kit, s: &State) -> El {
     let (title, body) = match s.view {
-        View::Music if s.scan.is_some() => ("Importing your music…".to_string(), format!("{} songs so far", s.scanned)),
+        View::Music if s.scan.is_some() && s.search.text.is_empty() => ("Importing your music…".to_string(), format!("{} songs so far", s.scanned)),
         View::Music if s.search.text.is_empty() => (
             "Your library is empty".into(),
             "Drop a folder of music here, or choose Add Folder to Library from the menu at the top right.".into(),
@@ -327,8 +327,7 @@ pub fn status_bar(s: &State, k: &Kit) -> El {
         .child(lcd::toggle(k, "new-playlist", &icons::PLUS, false, "New playlist (Ctrl+N)", |s: &mut State| crate::sidebar::new_playlist(s, Vec::new())))
         .child(lcd::toggle(k, "shuffle", &icons::SHUFFLE, s.settings.shuffle, "Shuffle", |s: &mut State| s.toggle_shuffle()))
         .child(lcd::toggle(k, "repeat", repeat_icon, s.settings.repeat != crate::queue::Repeat::Off, repeat_tip, |s: &mut State| {
-            s.settings.repeat = s.settings.repeat.next();
-            s.settings_changed();
+            s.set_repeat(s.settings.repeat.next());
         }))
         .child(lcd::toggle(k, "artwork", &icons::ARTWORK, s.settings.artwork, "Show artwork", |s: &mut State| {
             s.settings.artwork = !s.settings.artwork;

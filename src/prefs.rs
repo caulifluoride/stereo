@@ -4,12 +4,12 @@
 //! row height and text size (Appearance); and artwork lookups and scrobbling (Online).
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog as KitDialog, Kit, ScrollBar, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog as KitDialog, IconButton, IconButtonVariant, Kit, ScrollBar, SegmentedControl, Switch, TextInput};
 
 use crate::dialogs::Dialog;
 use crate::settings::{Accent, COLUMNS, Density, EQ_BANDS, EQ_PRESETS, Gain, Launch, PlayCount, Settings, SkipCount, Theme};
 use crate::widgets::{heading, line, pick, slider};
-use crate::State;
+use crate::{State, icons};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -167,11 +167,22 @@ fn library_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let st = &s.settings;
     let mut folders = col().gap(4.0);
     for f in &s.lib.folders {
-        folders = folders.child(text(f.display().to_string()).font(k.ty.small).color(k.c.text_muted).truncate());
+        let dir = f.clone();
+        folders = folders.child(row().key(format!("folder-{}", f.display())).w(330.0).gap(6.0).center_y()
+            .child(text(f.display().to_string()).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0).grow(1.0))
+            .child(IconButton::new(&icons::MINUS).variant(IconButtonVariant::GhostMuted).label("Stop using this folder")
+                .help("Stop looking in this folder. Its songs stay in the library.")
+                .on_press(move |s: &mut State| {
+                    s.lib.folders.retain(|f| *f != dir);
+                    s.changed();
+                    s.restart_watch();
+                }).build(k).key("folder-remove")));
     }
     if s.lib.folders.is_empty() {
         folders = folders.child(text("No folders yet.").font(k.ty.small).color(k.c.text_muted));
     }
+    folders = folders.child(row().child(Button::new("Add Folder…").icon(&icons::PLUS).variant(ButtonVariant::Outline).control_size(ControlSize::Small)
+        .on_press_tx(crate::menus::add_folder).build(k).key("folder-add")));
     let watching = s.watch.as_ref().map_or(0, |w| w.folders.len());
     let watch_note = if st.watch && watching < s.lib.folders.len() && s.live {
         "Some folders can't be watched; Check Folders for New Songs reads them."

@@ -2,6 +2,7 @@
 //! after the last change, so a burst of ratings or an import writes once) and a worker writes
 //! the bytes to a temporary file and renames it over the old one.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -13,12 +14,17 @@ pub struct Saver {
 
 static LATEST: Mutex<u64> = Mutex::new(0);
 
-fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes a file whole: to one beside it first, then over it.
+pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
+    // On disk before it takes the old one's place, so a power cut can't leave an empty file.
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, path)
 }
 

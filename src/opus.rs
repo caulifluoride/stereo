@@ -160,8 +160,13 @@ fn parse_head(head: &[u8]) -> Result<Head, String> {
     let pre_skip = u64::from(u16::from_le_bytes([head[10], head[11]]));
     // Q7.8 decibels.
     let db = f32::from(i16::from_le_bytes([head[16], head[17]])) / 256.0;
+    if channels == 0 {
+        return Err("the Opus header is damaged".into());
+    }
     let (streams, coupled, mapping) = match head[18] {
-        0 => (1, channels.saturating_sub(1), &[0u8, 1][..channels.min(2)]),
+        // Family 0 is mono or stereo only.
+        0 if channels > 2 => return Err("the Opus header is damaged".into()),
+        0 => (1, channels - 1, &[0u8, 1][..channels]),
         _ if head.len() >= 21 + channels => (usize::from(head[19]), usize::from(head[20]), &head[21..21 + channels]),
         _ => return Err("the Opus header is damaged".into()),
     };
@@ -243,6 +248,8 @@ mod tests {
         // 5.1: four streams, two of them coupled.
         let h = parse_head(&head(6, 0, 1, &[4, 2, 0, 4, 1, 2, 3, 5])).unwrap();
         assert_eq!(h.layout.nb_streams(), 4);
+        assert!(parse_head(&head(3, 0, 0, &[])).is_err(), "family 0 has two channels at most");
+        assert!(parse_head(&head(0, 0, 0, &[])).is_err());
         assert!(parse_head(b"OpusTags").is_err());
         assert!(parse_head(&head(6, 0, 1, &[4, 2, 0])).is_err());
     }

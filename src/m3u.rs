@@ -16,13 +16,21 @@ pub fn write(lib: &Library, ids: &[u64]) -> String {
     out
 }
 
+/// A playlist file's bytes as text: UTF-8, or Latin-1 as old `.m3u` files are.
+pub fn decode(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
 /// The songs a playlist file lists, as paths, in order.
 pub fn read(text: &str, dir: &Path) -> Vec<PathBuf> {
     text.lines()
         .map(|l| l.trim().trim_start_matches('\u{feff}'))
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
-            let l = l.strip_prefix("file://").map(unescape).unwrap_or_else(|| l.to_string());
+            let l = l.strip_prefix("file://").map(|l| unescape(l.strip_prefix("localhost").unwrap_or(l))).unwrap_or_else(|| l.to_string());
             let p = PathBuf::from(l);
             if p.is_absolute() { p } else { dir.join(p) }
         })
@@ -61,6 +69,12 @@ mod tests {
         let text = write(&lib, &[b, a]);
         assert_eq!(text, "#EXTM3U\n#EXTINF:5,B\n/m/b.flac\n#EXTINF:61,Abba - A\n/m/a song.mp3\n");
         assert_eq!(read(&text, Path::new("/x")), [PathBuf::from("/m/b.flac"), PathBuf::from("/m/a song.mp3")]);
+    }
+
+    #[test]
+    fn old_playlists_read_as_latin_1() {
+        assert_eq!(decode(b"caf\xe9.mp3"), "café.mp3");
+        assert_eq!(decode("café.mp3".as_bytes()), "café.mp3");
     }
 
     #[test]

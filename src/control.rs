@@ -14,7 +14,7 @@ use rune::Tx;
 use crate::State;
 use crate::library::{TrackId, now};
 use crate::party::{Candidate, Source};
-use crate::queue::Queue;
+use crate::queue::{Queue, Repeat};
 use crate::rows::{Extra, View};
 
 /// The song loaded in the player.
@@ -33,11 +33,15 @@ pub struct Now {
     pub scrobbled: bool,
     /// When it started, in Unix seconds, as a scrobble records it.
     pub started: u64,
+    /// Seconds of it heard, however it was sought about in.
+    pub heard: f32,
+    /// The desktop and the scrobblers have been told it's playing.
+    pub announced: bool,
 }
 
 impl Now {
     pub fn new(track: TrackId, token: u64, playing: bool, party: bool, duration: f32) -> Now {
-        Now { track, token, playing, party, duration, counted: false, scrobbled: false, started: now() }
+        Now { track, token, playing, party, duration, counted: false, scrobbled: false, started: now(), heard: 0.0, announced: false }
     }
 }
 
@@ -112,6 +116,10 @@ impl State {
 
     /// A song began playing: say so on the desktop and to the scrobblers.
     fn song_started(&mut self) {
+        if let Some(n) = &mut self.now {
+            n.started = now().saturating_sub(self.pos as u64);
+            n.announced = true;
+        }
         let Some(t) = self.now.and_then(|n| self.lib.get(n.track)) else { return };
         if self.live && self.settings.notify {
             let by = [t.artist.as_str(), t.album.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" — ");
@@ -176,6 +184,14 @@ impl State {
     /// Starts row `i` of the track list, the rest of the list queued after it.
     pub fn play_row(&mut self, i: usize) {
         let Some(&id) = self.rows.get(i) else { return };
+        if self.view == View::UpNext {
+            // It's playing now, so it's no longer next; the list it interrupted stays.
+            let key = HashSet::from([self.row_keys[i].clone()]);
+            crate::rows::remove_keys(&mut self.up_next, &key);
+            self.load(id, false, true, 0.0);
+            self.up_next_changed();
+            return;
+        }
         self.queue = Queue::start(self.rows.clone(), i, self.settings.shuffle, &mut self.rng);
         self.load(id, false, true, 0.0);
     }
@@ -213,7 +229,11 @@ impl State {
             }
             Some(ref mut n) => {
                 n.playing = true;
+                let first = !n.announced;
                 self.engine.play();
+                if first {
+                    self.song_started();
+                }
             }
             // Nothing loaded: play what's selected, else Party Shuffle or the list's top.
             None => {
@@ -224,8 +244,7 @@ impl State {
                         None => self.start_party(),
                     }
                 } else {
-                    let sel = self.selected_tracks();
-                    let i = sel.first().and_then(|id| self.rows.iter().position(|r| r == id)).unwrap_or(0);
+                    let i = self.selected_rows().first().copied().unwrap_or(0);
                     self.play_row(i);
                 }
             }
@@ -240,6 +259,7 @@ impl State {
         {
             t.skips += 1;
             self.changed();
+            self.refresh_smart();
         }
     }
 
@@ -249,6 +269,23 @@ impl State {
             t.last_played = Some(now());
         }
         self.changed();
+        self.refresh_smart();
+    }
+
+    /// Smart playlists follow play and skip counts as they change.
+    fn refresh_smart(&mut self) {
+        if matches!(self.view, View::Smart(_) | View::UserSmart(_)) {
+            self.refresh();
+        }
+    }
+
+    /// Reads where the song is, and adds up how much of it has been heard.
+    pub fn read_position(&mut self, since: Duration) {
+        let at = self.engine.position();
+        if let Some(n) = &mut self.now {
+            n.heard += (at - self.pos).clamp(0.0, since.as_secs_f32() + 0.25);
+        }
+        self.pos = at;
     }
 
     /// Counts the play and the scrobble a song had coming when it ends.
@@ -258,7 +295,8 @@ impl State {
         }
         if !n.scrobbled
             && self.live
-            && crate::scrobble::due(n.duration, n.duration)
+            // The last moments may have gone by since the position was read.
+            && crate::scrobble::due(n.heard + 1.0, n.duration)
             && let Some(t) = self.lib.get(n.track)
         {
             self.scrobbler.scrobble(&self.settings, t, n.started);
@@ -313,7 +351,7 @@ impl State {
                 m.counted = true;
             }
         }
-        if !n.scrobbled && crate::scrobble::due(self.pos, n.duration) {
+        if !n.scrobbled && crate::scrobble::due(n.heard, n.duration) {
             if self.live
                 && let Some(t) = self.lib.get(n.track)
             {
@@ -411,6 +449,33 @@ impl State {
         self.sync_preload();
     }
 
+    pub fn set_repeat(&mut self, r: Repeat) {
+        self.settings.repeat = r;
+        self.settings_changed();
+        self.sync_preload();
+    }
+
+    /// Whether the sleep timer stops the music when the song `n` ends.
+    fn sleeps_after(&self, n: Now) -> bool {
+        match self.sleep {
+            Some(Sleep::EndOfSong) => true,
+            Some(Sleep::EndOfAlbum) => {
+                let next = if n.party { self.lib.party.upcoming.first().map(|e| e.track) } else { self.up_next.first().copied().or_else(|| self.queue.peek(self.settings.repeat)) };
+                !self.same_album(n.track, next)
+            }
+            _ => false,
+        }
+    }
+
+    /// Stops for the sleep timer, ready to carry on from the next song.
+    fn sleep_now(&mut self, n: Now) {
+        self.sleep = None;
+        match self.step(n, true) {
+            Some(id) => self.load(id, n.party, false, 0.0),
+            None => self.stop(),
+        }
+    }
+
     /// A song played to its end with nothing queued after it: count it, then move on, unless
     /// the sleep timer stops here.
     pub fn ended(&mut self, token: u64) {
@@ -420,21 +485,8 @@ impl State {
             m.counted = true;
             m.scrobbled = true;
         }
-        let stop = match self.sleep {
-            Some(Sleep::EndOfSong) => true,
-            Some(Sleep::EndOfAlbum) => {
-                let next = if n.party { self.lib.party.upcoming.first().map(|e| e.track) } else { self.up_next.first().copied().or_else(|| self.queue.peek(self.settings.repeat)) };
-                !self.same_album(n.track, next)
-            }
-            _ => false,
-        };
-        if stop {
-            self.sleep = None;
-            // Ready to carry on from the next song, paused.
-            match self.step(n, true) {
-                Some(id) => self.load(id, n.party, false, 0.0),
-                None => self.stop(),
-            }
+        if self.sleeps_after(n) {
+            self.sleep_now(n);
             return;
         }
         self.next(true);
@@ -445,6 +497,11 @@ impl State {
     pub fn advanced(&mut self, from: u64, to: u64) {
         let Some(n) = self.now.filter(|n| n.token == from) else { return };
         self.finish(n);
+        // The timer was set after the next song had gone to the audio thread.
+        if self.sleeps_after(n) {
+            self.sleep_now(n);
+            return;
+        }
         let expected = self.preload.filter(|&(t, _)| t == to).map(|(_, id)| id);
         self.preload = None;
         match self.step(n, true) {
@@ -469,12 +526,21 @@ impl State {
         let (name, path) = self.lib.get(n.track).map(|t| (t.title.clone(), t.path.clone())).unwrap_or_default();
         eprintln!("stereo: couldn't play {}: {why}", path.display());
         self.notice = Some(format!("Couldn't play “{name}”: {why}"));
+        if why == crate::audio::NO_DEVICE {
+            // No other song would do better: stay on this one.
+            if let Some(m) = &mut self.now {
+                m.playing = false;
+            }
+            return;
+        }
         self.failures += 1;
-        if self.failures < 5 {
-            self.next(true);
-        } else {
-            self.failures = 0;
-            self.stop();
+        // Repeating one song would only fail again. A song loaded paused stays paused.
+        match self.step(n, self.settings.repeat != Repeat::One) {
+            Some(id) if self.failures < 5 => self.load(id, n.party, n.playing, 0.0),
+            _ => {
+                self.failures = 0;
+                self.stop();
+            }
         }
     }
 
@@ -525,6 +591,7 @@ impl State {
             self.browser.artist = None;
             self.browser.album = None;
             self.select_view(View::Music);
+            self.refresh();
         }
         self.table.reveal(n.track.to_string(), tx);
     }

@@ -213,6 +213,30 @@ pub fn source(lib: &Library, view: View, extra: &Extra) -> Vec<TrackId> {
     }
 }
 
+/// Each row's key: its song's id, and which copy it is where a playlist has a song twice, so
+/// one of two copies can be selected, played or taken out.
+pub fn keys(ids: &[TrackId]) -> Vec<String> {
+    let mut seen: HashMap<TrackId, u32> = HashMap::new();
+    ids.iter()
+        .map(|id| {
+            let n = seen.entry(*id).or_default();
+            *n += 1;
+            if *n == 1 { id.to_string() } else { format!("{id}#{n}") }
+        })
+        .collect()
+}
+
+/// The song a row's key is for.
+pub fn key_track(key: &str) -> Option<TrackId> {
+    key.split('#').next()?.parse().ok()
+}
+
+/// Takes the rows with these keys out of `list`.
+pub fn remove_keys(list: &mut Vec<TrackId>, gone: &HashSet<String>) {
+    let mut keys = keys(list).into_iter();
+    list.retain(|_| keys.next().is_some_and(|k| !gone.contains(&k)));
+}
+
 /// Works out the browser's lists and the rows. `browse` is whether the browser narrows the
 /// rows (it shows in Music only).
 pub fn compute(lib: &Library, view: View, search: &str, sort: Option<(&str, SortDir)>, browser: &mut Browser, browse: bool, extra: &Extra) -> Vec<TrackId> {
@@ -322,6 +346,15 @@ mod tests {
         let ids = compute(&lib, View::Music, "zed", None, &mut b, true, &Extra::default());
         assert_eq!(b.genre, None);
         assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn one_of_two_copies_can_go() {
+        let mut list = vec![7, 8, 7, 7];
+        assert_eq!(keys(&list), ["7", "8", "7#2", "7#3"]);
+        assert_eq!(key_track("7#2"), Some(7));
+        remove_keys(&mut list, &HashSet::from(["7#2".to_string(), "8".to_string()]));
+        assert_eq!(list, [7, 7]);
     }
 
     #[test]

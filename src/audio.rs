@@ -44,6 +44,9 @@ enum Cmd {
     Stop,
 }
 
+/// What a song fails with when there's nothing to play it on.
+pub const NO_DEVICE: &str = "no sound device";
+
 /// What the audio thread has to say, taken by the UI in `poll`, in order.
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -224,7 +227,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, tone: Arc<Tone>, wake: rune::Wake
             // Keep answering so loads report failure instead of hanging the queue.
             while let Ok(c) = rx.recv() {
                 if let Cmd::Load { song, .. } = c {
-                    news(Event::Failed(song.token, "no sound device".into()));
+                    news(Event::Failed(song.token, NO_DEVICE.into()));
                 }
             }
             return;
@@ -385,7 +388,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, tone: Arc<Tone>, wake: rune::Wake
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// Half a second of a 440 Hz tone as a 16-bit mono WAV.

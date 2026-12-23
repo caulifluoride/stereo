@@ -156,14 +156,18 @@ impl<S: Source> Dsp<S> {
         self.rate = self.inner.sample_rate().get();
         self.channels = self.inner.channels().get();
         let mut gain = self.levels.factor(t.gain, t.preamp);
-        self.filters.clear();
+        let old = std::mem::take(&mut self.filters);
         if t.eq_on && t.eq.iter().any(|&g| g != 0.0) {
             let nyquist = self.rate as f32 / 2.0;
-            let chain: Vec<Biquad> = EQ_BANDS.iter().zip(t.eq).filter(|&(&f, g)| g != 0.0 && f < nyquist * 0.9).map(|(&f, g)| Biquad::peaking(f, g, self.rate as f32)).collect();
+            let chain: Vec<Biquad> = EQ_BANDS.iter().zip(t.eq).filter(|&(&f, _)| f < nyquist * 0.9).map(|(&f, g)| Biquad::peaking(f, g, self.rate as f32)).collect();
             // Boosts would clip at full scale; bring the whole song down by the biggest one.
             let boost = t.eq.iter().copied().fold(0.0f32, f32::max);
             gain *= 10f32.powf(-boost / 20.0);
             self.filters = vec![chain; usize::from(self.channels)];
+            // Moving a slider carries on from where the filters were; starting them over clicks.
+            for (new, old) in self.filters.iter_mut().flatten().zip(old.iter().flatten()) {
+                (new.z1, new.z2) = (old.z1, old.z2);
+            }
         }
         self.gain = gain;
         self.channel = 0;
@@ -174,13 +178,14 @@ impl<S: Source> Iterator for Dsp<S> {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
-        if self.check == 0 {
+        // Only between frames, so each channel's samples stay with its own filters.
+        if self.check == 0 && self.channel == 0 {
             self.check = 4096;
             if self.tone.version.load(Ordering::Acquire) != self.seen || self.inner.sample_rate().get() != self.rate || self.inner.channels().get() != self.channels {
                 self.update();
             }
         }
-        self.check -= 1;
+        self.check = self.check.saturating_sub(1);
         let mut x = self.inner.next()?;
         if let Some(chain) = self.filters.get_mut(self.channel) {
             for f in chain {

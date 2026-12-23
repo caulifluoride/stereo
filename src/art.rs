@@ -115,6 +115,14 @@ fn keep_showing(bytes: &[u8]) -> Option<PathBuf> {
     let key = bytes.iter().step_by(97).fold(bytes.len() as u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(1099511628211));
     let path = dir.join(format!("now-{key:016x}.img"));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none() {
+        // Left by the last run.
+        for old in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if old != path && old.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("now-")) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
     if last.as_ref() != Some(&path) {
         std::fs::write(&path, bytes).ok()?;
         if let Some(old) = last.replace(path.clone()) {
@@ -152,7 +160,8 @@ fn online_cover(artist: &str, album: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let found = lookup(artist, album);
+    // Offline, or the service is down: not an answer, so ask again another time.
+    let found = lookup(artist, album).ok()?;
     if let Some(dir) = img.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -185,30 +194,32 @@ fn phrase(s: &str) -> String {
     format!("\"{}\"", s.trim().replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn lookup(artist: &str, album: &str) -> Option<Vec<u8>> {
+/// The album's cover, or none if the archive has none. An error is a question unanswered.
+fn lookup(artist: &str, album: &str) -> Result<Option<Vec<u8>>, String> {
     let mut q = format!("releasegroup:{}", phrase(album));
     if !artist.trim().is_empty() {
         q.push_str(&format!(" AND artist:{}", phrase(artist)));
     }
     wait_turn();
-    let mut resp = net::agent().get("https://musicbrainz.org/ws/2/release-group/").query("query", &q).query("fmt", "json").query("limit", "3").call().ok()?;
+    let mut resp = net::agent().get("https://musicbrainz.org/ws/2/release-group/").query("query", &q).query("fmt", "json").query("limit", "3").call().map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return None;
+        return Err(format!("MusicBrainz answered {}", resp.status()));
     }
-    let body: serde_json::Value = resp.body_mut().read_json().ok()?;
-    let groups = body["release-groups"].as_array()?;
+    let body: serde_json::Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    let Some(groups) = body["release-groups"].as_array() else { return Ok(None) };
     // The best match that the archive has a cover for.
     for g in groups.iter().filter(|g| g["score"].as_u64().unwrap_or(0) >= 90) {
         let Some(id) = g["id"].as_str() else { continue };
-        let Ok(mut r) = net::agent().get(&format!("https://coverartarchive.org/release-group/{id}/front-500")).call() else { continue };
-        if !r.status().is_success() {
+        let mut r = net::agent().get(&format!("https://coverartarchive.org/release-group/{id}/front-500")).call().map_err(|e| e.to_string())?;
+        if r.status().as_u16() == 404 {
             continue;
         }
-        if let Ok(b) = r.body_mut().with_config().limit(15 * 1024 * 1024).read_to_vec() {
-            return Some(b);
+        if !r.status().is_success() {
+            return Err(format!("the Cover Art Archive answered {}", r.status()));
         }
+        return r.body_mut().with_config().limit(15 * 1024 * 1024).read_to_vec().map(Some).map_err(|e| e.to_string());
     }
-    None
+    Ok(None)
 }
 
 /// A cover for `album`: a soft two-colour gradient with rings, its hues from the name.

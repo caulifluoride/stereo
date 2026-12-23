@@ -85,6 +85,8 @@ pub struct State {
     pub view: View,
     /// The track list's rows, in order, worked out by [`State::refresh`].
     pub rows: Vec<TrackId>,
+    /// Each row's key in the table (see [`rows::keys`]).
+    pub row_keys: Vec<String>,
     pub party_rows: Vec<(party::Entry, Place)>,
     pub table: TableState,
     pub table_party: TableState,
@@ -129,12 +131,12 @@ pub struct State {
     pub missing: HashSet<TrackId>,
     /// A check for missing files is under way.
     pub checking: bool,
-    /// Files being read in to join a playlist once they're in the library.
-    pub pending_adds: Vec<(u64, PathBuf)>,
+    /// Files to join a playlist, in order, once they've all been read into the library.
+    pub pending_adds: Vec<(u64, Vec<PathBuf>)>,
     /// Folders and files waiting for the scan running now to finish.
     pub scan_next: Vec<PathBuf>,
     /// Changes on disk the folder watcher saw, held until things go quiet.
-    pub watched: (Vec<PathBuf>, Vec<PathBuf>, Option<Instant>),
+    pub watched: (watch::Changes, Option<Instant>),
     pub watch: Option<watch::Watch>,
     pub mpris: Option<mpris::Mpris>,
     pub scrobbler: scrobble::Scrobbler,
@@ -150,6 +152,8 @@ pub struct State {
     pub scratch: TextEdit,
     /// The last time the poll counted plays and checked the sleep timer.
     ticked: Option<Instant>,
+    /// The last time the poll read the song's position.
+    timed: Option<Instant>,
     saver: Option<Saver>,
     dirty: Option<Instant>,
     /// Whether the window is ours to play sound in (not a headless run).
@@ -174,6 +178,7 @@ impl State {
         let browse = self.view == View::Music && self.settings.browser;
         let extra = rows::Extra { sizes: self.settings.smart, up_next: &self.up_next, missing: Some(&self.missing) };
         self.rows = rows::compute(&self.lib, self.view, &self.search.text, sort.as_ref().map(|(c, d)| (c.as_str(), *d)), &mut self.browser, browse, &extra);
+        self.row_keys = rows::keys(&self.rows);
         // The browser lists show their choice, All when a choice fell away.
         let pick = |c: &Option<String>| c.as_ref().map_or_else(|| "all".to_string(), |v| format!("v{v}"));
         for (table, choice) in [(&mut self.table_genre, &self.browser.genre), (&mut self.table_artist, &self.browser.artist), (&mut self.table_album, &self.browser.album)] {
@@ -211,7 +216,12 @@ impl State {
             let sel: HashSet<&str> = self.table_party.selected().collect();
             return self.party_rows.iter().filter(|(e, _)| sel.contains(e.serial.to_string().as_str())).map(|(e, _)| e.track).collect();
         }
-        self.rows.iter().copied().filter(|id| self.table.is_selected(&id.to_string())).collect()
+        self.selected_rows().into_iter().map(|i| self.rows[i]).collect()
+    }
+
+    /// The rows of the track list selected, by position.
+    pub fn selected_rows(&self) -> Vec<usize> {
+        (0..self.rows.len()).filter(|&i| self.table.is_selected(&self.row_keys[i])).collect()
     }
 
     /// The song whose artwork shows: the one selected, else the one playing.
@@ -219,7 +229,7 @@ impl State {
         let selected = if self.view == View::Party {
             self.table_party.cursor().and_then(|c| c.parse().ok()).and_then(|s: u64| self.party_rows.iter().find(|(e, _)| e.serial == s)).map(|(e, _)| e.track)
         } else {
-            self.table.cursor().and_then(|c| c.parse().ok()).filter(|id| self.rows.contains(id))
+            self.table.cursor().and_then(rows::key_track).filter(|id| self.rows.contains(id))
         };
         selected.or(self.now.map(|n| n.track))
     }
@@ -245,7 +255,8 @@ impl State {
     /// Adds folders or files to the library, scanning them on a worker. A scan already
     /// running finishes first; these follow it.
     pub fn import(&mut self, paths: Vec<PathBuf>) {
-        let Some(wake) = self.waker.clone() else { return };
+        // Asked for by name, songs taken out before come back.
+        self.lib.removed.retain(|r| !paths.iter().any(|p| r.starts_with(p)));
         let mut new_folder = false;
         for p in &paths {
             if p.is_dir() && !self.lib.folders.iter().any(|f| p.starts_with(f)) {
@@ -256,27 +267,50 @@ impl State {
         if new_folder {
             self.restart_watch();
         }
+        self.read_in(paths);
+    }
+
+    /// Looks through the library's folders for new and changed songs.
+    pub fn rescan(&mut self) {
+        self.read_in(self.lib.folders.clone());
+    }
+
+    /// Scans `paths` on a worker, after any scan already running. Songs taken out of the
+    /// library stay out.
+    fn read_in(&mut self, paths: Vec<PathBuf>) {
+        let Some(wake) = self.waker.clone() else { return };
         if self.scan.is_some() {
             self.scan_next.extend(paths);
             return;
         }
         let known = self.lib.tracks.iter().map(|t| (t.path.clone(), t.modified)).collect();
         self.scanned = 0;
-        self.scan = Some(library::scan(paths, known, wake));
+        self.scan = Some(library::scan(paths, known, self.lib.removed.clone(), wake));
         self.changed();
     }
 
-    /// Reads `files` in and adds them to playlist `id` once they're in the library; those it
-    /// has already join now.
+    /// Adds `files` to playlist `id` in their order, reading in those not in the library yet.
     pub fn import_into(&mut self, id: u64, files: Vec<PathBuf>) {
-        let known: Vec<TrackId> = files.iter().filter_map(|f| self.lib.by_path(f)).collect();
-        menus::add_to_playlist(self, id, &known);
-        let new: Vec<PathBuf> = files.into_iter().filter(|f| !self.lib.contains_path(f)).collect();
+        let new: Vec<PathBuf> = files.iter().filter(|f| !self.lib.contains_path(f)).cloned().collect();
+        self.pending_adds.push((id, files));
         if new.is_empty() {
-            return;
+            self.join_pending(false);
+        } else {
+            self.import(new);
         }
-        self.pending_adds.extend(new.iter().map(|p| (id, p.clone())));
-        self.import(new);
+    }
+
+    /// Adds files read in for playlists to them: each playlist's once they're all in the
+    /// library, or, with nothing left to read (`done`), those that are.
+    fn join_pending(&mut self, done: bool) {
+        for (id, files) in std::mem::take(&mut self.pending_adds) {
+            let ids: Vec<TrackId> = files.iter().filter_map(|f| self.lib.by_path(f)).collect();
+            if done || ids.len() == files.len() {
+                menus::add_to_playlist(self, id, &ids);
+            } else {
+                self.pending_adds.push((id, files));
+            }
+        }
     }
 
     /// Reads `paths`' tags again on a worker; [`Job::TagsChanged`] answers.
@@ -319,21 +353,28 @@ impl State {
     /// Takes in what the folder watcher saw, once nothing has changed for a moment.
     fn take_watched(&mut self, changes: watch::Changes) {
         if !changes.is_empty() {
-            self.watched.0.extend(changes.added);
-            self.watched.1.extend(changes.removed);
-            self.watched.2 = Some(Instant::now());
+            self.watched.0.added.extend(changes.added);
+            self.watched.0.removed.extend(changes.removed);
+            self.watched.0.moved.extend(changes.moved);
+            self.watched.1 = Some(Instant::now());
         }
     }
 
     fn settle_watched(&mut self) -> bool {
-        let Some(at) = self.watched.2 else { return false };
+        let Some(at) = self.watched.1 else { return false };
         if at.elapsed() < Duration::from_secs(2) {
             return false;
         }
-        let added = std::mem::take(&mut self.watched.0);
-        let removed = std::mem::take(&mut self.watched.1);
-        self.watched.2 = None;
+        let watch::Changes { added, removed, moved } = std::mem::take(&mut self.watched.0);
+        self.watched.1 = None;
         let mut changed = false;
+        // Songs follow files that were renamed or moved.
+        for (from, to) in &moved {
+            if !from.exists() && (to.is_dir() || library::is_audio(to) && to.exists()) && self.lib.relocate(from, to) > 0 {
+                changed = true;
+                self.changed();
+            }
+        }
         // Songs whose files went away are missing until they come back.
         for p in &removed {
             for t in self.lib.tracks.iter().filter(|t| t.path.starts_with(p) && !t.path.exists()) {
@@ -364,7 +405,7 @@ impl State {
         reload.sort();
         reload.dedup();
         if !new.is_empty() {
-            self.import(new);
+            self.read_in(new);
         }
         if !reload.is_empty() {
             self.reload_tags(reload);
@@ -417,7 +458,11 @@ impl State {
             M::Stop => self.stop(),
             M::Next => self.next(false),
             M::Prev => self.prev(),
+            // Past the end is the next song, as the MPRIS spec has it; a position past it is
+            // out of range and ignored.
+            M::Seek(d) if self.now.is_some_and(|n| n.duration > 0.0 && self.pos + d > n.duration) => self.next(false),
             M::Seek(d) => self.seek(self.pos + d),
+            M::SetPosition(at) if self.now.is_some_and(|n| at > n.duration) => {}
             M::SetPosition(at) => self.seek(at),
             M::Volume(v) => self.set_volume(v),
             M::Shuffle(on) => {
@@ -426,13 +471,11 @@ impl State {
                 }
             }
             M::Loop(l) => {
-                self.settings.repeat = match l {
+                self.set_repeat(match l {
                     "Track" => queue::Repeat::One,
                     "Playlist" => queue::Repeat::All,
                     _ => queue::Repeat::Off,
-                };
-                self.settings_changed();
-                self.sync_preload();
+                });
             }
         }
         if matches!(c, M::Seek(_) | M::SetPosition(_))
@@ -505,7 +548,7 @@ impl State {
                 }
                 Err(e) => self.prefs.status = Some(format!("Couldn't sign in to Last.fm: {e}")),
             },
-            Job::ScrobbleFailed(e) => self.prefs.status = Some(format!("Scrobbles are waiting to be sent ({e}).")),
+            Job::ScrobbleFailed(e) => self.prefs.status = Some(format!("Not every scrobble was sent ({e}).")),
         }
     }
 
@@ -513,15 +556,21 @@ impl State {
         if self.now.is_some_and(|n| ids.contains(&n.track)) {
             self.stop();
         }
+        let gone: Vec<PathBuf> = ids.iter().filter(|id| !self.missing.contains(id)).filter_map(|&id| self.lib.get(id)).map(|t| t.path.clone()).collect();
         self.lib.remove(ids);
+        // The files are still there; the next scan would bring them straight back.
+        self.lib.removed.extend(gone);
         self.queue.retain(|t| !ids.contains(&t));
+        self.up_next.retain(|t| !ids.contains(t));
+        self.missing.retain(|t| !ids.contains(t));
         self.table.clear_selection();
         self.changed();
         self.refresh();
+        self.sync_preload();
     }
 
     fn save_now(&mut self) {
-        self.settings.resume = self.now.map(|n| settings::Resume { track: n.track, at: self.pos, party: n.party });
+        self.settings.resume = self.now.map(|n| settings::Resume { track: n.track, at: self.pos, party: n.party, counted: n.counted, scrobbled: n.scrobbled });
         if let Some(s) = &self.saver {
             s.save_now(&self.lib);
         }
@@ -554,6 +603,7 @@ fn init() -> State {
         lib,
         view: View::Music,
         rows: Vec::new(),
+        row_keys: Vec::new(),
         party_rows: Vec::new(),
         table: TableState::new().key("tracks").multi_select(true),
         table_party: TableState::new().key("party").multi_select(true),
@@ -592,7 +642,7 @@ fn init() -> State {
         checking: false,
         pending_adds: Vec::new(),
         scan_next: Vec::new(),
-        watched: (Vec::new(), Vec::new(), None),
+        watched: (watch::Changes::default(), None),
         watch: None,
         mpris: None,
         scrobbler: scrobble::Scrobbler::none(),
@@ -603,6 +653,7 @@ fn init() -> State {
         smart_edit: None,
         scratch: TextEdit::new(""),
         ticked: None,
+        timed: None,
         saver: file.map(Saver::new),
         dirty: None,
         live: !headless,
@@ -632,12 +683,15 @@ fn setup(s: &mut State, waker: Waker) {
     s.engine = Engine::start(waker.clone());
     s.engine.volume(s.settings.volume);
     s.apply_playback();
-    s.scrobbler = scrobble::Scrobbler::start(s.jobs.clone(), waker.clone());
+    s.scrobbler = scrobble::Scrobbler::start(&s.settings, s.jobs.clone(), waker.clone());
     s.mpris = mpris::Mpris::start(waker.clone());
     s.restart_watch();
     if let Some(n) = s.now {
         // The resumed song, loaded where it left off.
         s.load(n.track, n.party, s.settings.on_launch == Launch::Playing, s.pos);
+        if let (Some(m), Some(r)) = (&mut s.now, s.settings.resume) {
+            (m.counted, m.scrobbled, m.heard) = (r.counted, r.scrobbled, r.at);
+        }
     }
     // Folders named on the command line, else new files in the folders scanned before, else
     // the music folder on a first run.
@@ -645,8 +699,7 @@ fn setup(s: &mut State, waker: Waker) {
     if !args.is_empty() {
         s.import(args);
     } else if !s.lib.folders.is_empty() {
-        let folders = s.lib.folders.clone();
-        s.import(folders);
+        s.rescan();
     } else if s.lib.tracks.is_empty()
         && let Some(m) = library::music_dir()
     {
@@ -684,7 +737,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if let Some(rx) = &s.scan {
-        let mut added = Vec::new();
+        let mut added = false;
         let mut refreshed = false;
         let mut done = false;
         while let Ok(found) = rx.try_recv() {
@@ -692,40 +745,28 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 Found::Tracks(ts) => {
                     s.scanned += ts.len();
                     for t in ts {
-                        let path = t.path.clone();
-                        if let Some(id) = s.lib.by_path(&path) {
+                        if let Some(id) = s.lib.by_path(&t.path) {
                             if let Some(old) = s.lib.get_mut(id) {
                                 old.take_tags_from(&t);
                             }
                             refreshed = true;
-                        } else if let Some(id) = s.lib.add(t) {
-                            added.push((path, id));
+                        } else {
+                            added |= s.lib.add(t).is_some();
                         }
                     }
                 }
                 Found::Done(_) => done = true,
             }
         }
-        // Files read in for a playlist join it.
-        if !s.pending_adds.is_empty() {
-            for (path, id) in &added {
-                let lists: Vec<u64> = s.pending_adds.iter().filter(|(_, p)| p == path).map(|(l, _)| *l).collect();
-                for l in lists {
-                    if let Some(p) = s.lib.playlist_mut(l) {
-                        p.tracks.push(*id);
-                    }
-                }
-            }
-        }
         if done {
             s.scan = None;
-            s.pending_adds.retain(|(_, p)| !p.exists() || !s.lib.contains_path(p));
+            s.join_pending(s.scan_next.is_empty());
             if !s.scan_next.is_empty() {
                 let next = std::mem::take(&mut s.scan_next);
-                s.import(next);
+                s.read_in(next);
             }
         }
-        if !added.is_empty() || refreshed {
+        if added || refreshed {
             s.changed();
             s.refresh();
             if let Some(n) = &mut s.now
@@ -734,20 +775,23 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 n.duration = t.duration;
             }
         }
-        changed |= !added.is_empty() || refreshed || done;
+        changed |= added || refreshed || done;
     }
     if let Some(w) = &s.watch {
         let c = w.take();
         s.take_watched(c);
     }
-    if s.watched.2.is_some() {
+    if s.watched.1.is_some() {
         changed |= s.settle_watched();
         tx.wake_after(Duration::from_millis(500));
     }
     if s.live && s.now.is_some_and(|n| n.playing) {
-        s.pos = s.engine.position();
+        let since = s.timed.replace(Instant::now()).map_or(Duration::ZERO, |t| t.elapsed());
+        s.read_position(since);
         s.publish_time();
         tx.wake_after(Duration::from_millis(250));
+    } else {
+        s.timed = None;
     }
     if s.ticked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
         s.ticked = Some(Instant::now());

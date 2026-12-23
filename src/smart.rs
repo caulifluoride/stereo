@@ -165,7 +165,7 @@ impl Rule {
                     Field::LastPlayed => t.last_played,
                     _ => Some(t.added),
                 };
-                let within = when.is_some_and(|w| today.saturating_sub(w) <= days * 86_400);
+                let within = when.is_some_and(|w| today.saturating_sub(w) <= days.saturating_mul(86_400));
                 if self.op == Op::InLast { within } else { !within }
             }
         }

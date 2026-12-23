@@ -52,6 +52,18 @@ impl Track {
         if self.album_artist.is_empty() { &self.artist } else { &self.album_artist }
     }
 
+    /// Fills an empty name, album or artist from the file's name and its folders'.
+    fn name_from_path(&mut self) {
+        let name = |s: Option<&std::ffi::OsStr>| s.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let parent = |n: usize| name(self.path.ancestors().nth(n).and_then(|p| p.file_name()));
+        let (title, album, artist) = (name(self.path.file_stem()), parent(1), parent(2));
+        for (field, from) in [(&mut self.title, title), (&mut self.album, album), (&mut self.artist, artist)] {
+            if field.is_empty() {
+                *field = from;
+            }
+        }
+    }
+
     /// Takes the tags and file facts a fresh read found, keeping this copy's id, rating, play
     /// counts and dates: what only the app knows about the song.
     pub fn take_tags_from(&mut self, fresh: &Track) {
@@ -86,11 +98,13 @@ pub struct Library {
     /// Folders scanned before, rescanned on launch for new files.
     pub folders: Vec<PathBuf>,
     pub party: Party,
+    /// Files the user took out of the library that are still on disk, so rescans leave them out.
+    pub removed: HashSet<PathBuf>,
     next_id: u64,
     #[serde(skip)]
     index: HashMap<TrackId, usize>,
     #[serde(skip)]
-    paths: HashSet<PathBuf>,
+    paths: HashMap<PathBuf, TrackId>,
 }
 
 pub fn now() -> u64 {
@@ -101,7 +115,7 @@ impl Library {
     /// Rebuilds the lookups after loading or removing tracks.
     pub fn reindex(&mut self) {
         self.index = self.tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-        self.paths = self.tracks.iter().map(|t| t.path.clone()).collect();
+        self.paths = self.tracks.iter().map(|t| (t.path.clone(), t.id)).collect();
         let top = self.tracks.iter().map(|t| t.id).chain(self.playlists.iter().map(|p| p.id)).chain(self.smart.iter().map(|p| p.id)).max().unwrap_or(0);
         self.next_id = self.next_id.max(top + 1);
     }
@@ -115,7 +129,7 @@ impl Library {
     }
 
     pub fn contains_path(&self, p: &Path) -> bool {
-        self.paths.contains(p)
+        self.paths.contains_key(p)
     }
 
     fn fresh_id(&mut self) -> u64 {
@@ -127,14 +141,15 @@ impl Library {
 
     /// Adds a scanned track unless its file is already in the library. Returns its new id.
     pub fn add(&mut self, mut t: Track) -> Option<TrackId> {
-        if self.paths.contains(&t.path) {
+        if self.paths.contains_key(&t.path) {
             return None;
         }
         t.id = self.fresh_id();
         if t.added == 0 {
             t.added = now();
         }
-        self.paths.insert(t.path.clone());
+        self.removed.remove(&t.path);
+        self.paths.insert(t.path.clone(), t.id);
         self.index.insert(t.id, self.tracks.len());
         let id = t.id;
         self.tracks.push(t);
@@ -194,10 +209,25 @@ impl Library {
     }
 
     pub fn by_path(&self, p: &Path) -> Option<TrackId> {
-        if !self.paths.contains(p) {
-            return None;
+        self.paths.get(p).copied()
+    }
+
+    /// A file or folder moved on disk: the songs in it follow, keeping their ratings and play
+    /// counts. Returns how many did.
+    pub fn relocate(&mut self, from: &Path, to: &Path) -> usize {
+        let mut moved = 0;
+        for t in &mut self.tracks {
+            let Ok(rest) = t.path.strip_prefix(from) else { continue };
+            let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            if new == t.path || self.paths.contains_key(&new) {
+                continue;
+            }
+            self.paths.remove(&t.path);
+            self.paths.insert(new.clone(), t.id);
+            t.path = new;
+            moved += 1;
         }
-        self.tracks.iter().find(|t| t.path == p).map(|t| t.id)
+        moved
     }
 
     pub fn remember_folder(&mut self, dir: &Path) {
@@ -213,10 +243,8 @@ impl Library {
 pub fn read_track(path: &Path) -> Option<Track> {
     let tagged = lofty::read_from_path(path).ok()?;
     let mut t = Track { path: path.to_path_buf(), duration: tagged.properties().duration().as_secs_f32(), ..Track::default() };
-    if let Ok(m) = std::fs::metadata(path) {
-        t.size = m.len();
-        t.modified = m.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
-    }
+    t.size = std::fs::metadata(path).map_or(0, |m| m.len());
+    t.modified = modified(path);
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
         let s = |v: Option<std::borrow::Cow<'_, str>>| v.map(|c| c.trim().to_string()).unwrap_or_default();
         t.title = s(tag.title());
@@ -228,16 +256,7 @@ pub fn read_track(path: &Path) -> Option<Track> {
         t.track_no = tag.track();
         t.disc_no = tag.disk();
     }
-    if t.title.is_empty() {
-        t.title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    }
-    let parent = |n: usize| path.ancestors().nth(n).and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned());
-    if t.album.is_empty() {
-        t.album = parent(1).unwrap_or_default();
-    }
-    if t.artist.is_empty() {
-        t.artist = parent(2).unwrap_or_default();
-    }
+    t.name_from_path();
     Some(t)
 }
 
@@ -289,10 +308,6 @@ impl TagEdit {
             }
         };
         set(&mut t.title, &self.title);
-        // An emptied name reads as the file's own name, as a file with no title tag does.
-        if t.title.is_empty() {
-            t.title = t.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        }
         set(&mut t.artist, &self.artist);
         set(&mut t.album, &self.album);
         set(&mut t.album_artist, &self.album_artist);
@@ -306,6 +321,8 @@ impl TagEdit {
         if let Some(n) = self.disc_no {
             t.disc_no = (n > 0).then_some(n);
         }
+        // An emptied name reads as the file's own name, as a file with no title tag does.
+        t.name_from_path();
     }
 }
 
@@ -386,8 +403,9 @@ fn modified(path: &Path) -> Option<u64> {
 
 /// Walks `roots` (folders or single files) on a worker, sending tracks in batches and calling
 /// `wake` after each. Files in `known` are skipped unless their modification time differs from
-/// the one remembered, so tags changed while the app was closed are read again.
-pub fn scan(roots: Vec<PathBuf>, known: HashMap<PathBuf, Option<u64>>, wake: rune::Waker) -> Receiver<Found> {
+/// the one remembered, so tags changed while the app was closed are read again. Files in `skip`
+/// are left alone.
+pub fn scan(roots: Vec<PathBuf>, known: HashMap<PathBuf, Option<u64>>, skip: HashSet<PathBuf>, wake: rune::Waker) -> Receiver<Found> {
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new().name("stereo-scan".into()).spawn(move || {
         let mut batch = Vec::new();
@@ -395,7 +413,7 @@ pub fn scan(roots: Vec<PathBuf>, known: HashMap<PathBuf, Option<u64>>, wake: run
         let files = roots.into_iter().flat_map(|r| walkdir::WalkDir::new(r).follow_links(true).into_iter().filter_map(Result::ok));
         for entry in files {
             let p = entry.path();
-            if !entry.file_type().is_file() || !is_audio(p) {
+            if !entry.file_type().is_file() || !is_audio(p) || skip.contains(p) {
                 continue;
             }
             if let Some(was) = known.get(p)
@@ -432,14 +450,16 @@ pub fn path() -> Option<PathBuf> {
 }
 
 pub fn load(path: &Path) -> Library {
+    // An unreadable file is kept aside rather than overwritten by the next save.
+    let unreadable = |e: &dyn std::fmt::Display| {
+        eprintln!("stereo: couldn't read {}: {e}", path.display());
+        let _ = std::fs::rename(path, path.with_extension("json.bad"));
+        Library::default()
+    };
     let mut lib: Library = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            eprintln!("stereo: couldn't read {}: {e}", path.display());
-            // Keep the unreadable file rather than overwrite it.
-            let _ = std::fs::rename(path, path.with_extension("json.bad"));
-            Library::default()
-        }),
-        Err(_) => Library::default(),
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| unreadable(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Library::default(),
+        Err(e) => unreadable(&e),
     };
     lib.reindex();
     lib
@@ -531,6 +551,40 @@ mod tests {
         let edit = TagEdit { title: Some(String::new()), ..TagEdit::default() };
         edit.apply(&mut t);
         assert_eq!(t.title, "Some Song");
+    }
+
+    #[test]
+    fn songs_follow_their_file_or_folder_when_it_moves() {
+        let mut lib = Library::default();
+        let a = lib.add(track("/m/x/a.mp3")).unwrap();
+        let b = lib.add(track("/m/xy/b.mp3")).unwrap();
+        assert_eq!(lib.relocate(Path::new("/m/x"), Path::new("/m/z")), 1);
+        assert_eq!(lib.by_path(Path::new("/m/z/a.mp3")), Some(a));
+        assert_eq!(lib.by_path(Path::new("/m/x/a.mp3")), None);
+        assert_eq!(lib.relocate(Path::new("/m/xy/b.mp3"), Path::new("/m/c.mp3")), 1);
+        assert_eq!(lib.by_path(Path::new("/m/c.mp3")), Some(b));
+        // Never onto a file another song has.
+        assert_eq!(lib.relocate(Path::new("/m/c.mp3"), Path::new("/m/z/a.mp3")), 0);
+    }
+
+    #[test]
+    fn scans_leave_out_files_the_user_removed() {
+        let dir = std::env::temp_dir().join(format!("stereo-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.wav", "b.wav"] {
+            crate::audio::tests::tone(&dir.join(n));
+        }
+        let found = |skip: HashSet<PathBuf>| -> Vec<PathBuf> {
+            scan(vec![dir.clone()], HashMap::new(), skip, std::sync::Arc::new(|| {}))
+                .iter()
+                .filter_map(|f| if let Found::Tracks(ts) = f { Some(ts) } else { None })
+                .flatten()
+                .map(|t| t.path)
+                .collect()
+        };
+        assert_eq!(found(HashSet::new()).len(), 2);
+        assert_eq!(found(HashSet::from([dir.join("a.wav")])), [dir.join("b.wav")]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
